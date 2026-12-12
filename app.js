@@ -5,8 +5,9 @@ import {
   generateSecretKey, getPublicKey, finalizeEvent, getEventHash,
   SimplePool, nip19, nip59, bytesToHex, hexToBytes,
 } from './lib/nostr.js'
+import { vapidOlustur, vapidAcik, vapidYetki, pushSifrele, b64u } from './bildirim.js'
 
-const SURUM = '0.1.1'
+const SURUM = '0.2.0'
 // Türkiye'den ölçüldü (Aralık 2026): hepsi şifreli zarfı kabul edip geri veriyor.
 // Elenenler: relay.damus.io (bağlanamadı), relay.nostr.net (okumada standart dışı
 // kimlik isteği), relay.0xchat.com, nostr.oxtr.dev, relay.nostr.band (erişilemedi).
@@ -21,6 +22,11 @@ const VARSAYILAN_ROLELER = [
 const IKI_GUN = 2 * 24 * 3600          // zarf zamanları gizlilik için en çok 2 gün geriye kaydırılır
 const AD_SINIR = 32
 const METIN_SINIR = 4000
+// Bildirim aracısı (Cloudflare Worker): şifreli bildirim zarfını Apple/Google'a iletir, başka bir şey yapmaz.
+const VARSAYILAN_ARACI = 'https://hidden-limit-82ad.yagimesaj.workers.dev/'
+// Şifreli kanaldan arkadaşa giden "bana bildirim böyle gönderilir" bileti (mesaj değil, listede görünmez)
+const BILET_TURU = 7101
+const PUSH_SUNUCULARI = [/^fcm\.googleapis\.com$/, /(^|\.)push\.apple\.com$/, /^updates\.push\.services\.mozilla\.com$/, /\.notify\.windows\.com$/]
 
 const now = () => Math.floor(Date.now() / 1000)
 const $ = (id) => document.getElementById(id)
@@ -67,6 +73,13 @@ const D = {
   havuz: null, abonelik: null,
   gorulen: new Set(),
   kurulumOlayi: null,
+  vapid: null, abone: null, biletler: {}, biletGonderildi: {}, araci: '',
+}
+
+function yerelMi() { return ['localhost', '127.0.0.1'].includes(location.hostname) }
+function araciAdresi() {
+  const p = new URLSearchParams(location.search).get('araci')
+  return p && yerelMi() ? p : VARSAYILAN_ARACI
 }
 
 function roleListesi() {
@@ -101,6 +114,10 @@ async function kimlikYukle() {
   D.pk = getPublicKey(D.sk)
   D.ad = (await db.get('ayar', 'ad')) || ''
   D.sonEsitleme = (await db.get('ayar', 'sonEsitleme')) || 0
+  D.vapid = (await db.get('ayar', 'vapid')) || null
+  D.abone = (await db.get('ayar', 'abone')) || null
+  D.biletler = (await db.get('ayar', 'biletler')) || {}
+  D.biletGonderildi = (await db.get('ayar', 'biletGonderildi')) || {}
   for (const k of await db.all('kisiler')) D.kisiler.set(k.pk, k)
   return true
 }
@@ -228,7 +245,7 @@ async function yayinla(m) {
     Promise.allSettled(D.havuz.publish(D.roleler, bana, { onauth: imzala })).catch(() => {})
     const kac = (await onaSonuc).filter((s) => s.status === 'fulfilled').length
     m.durum = kac > 0 ? 'iletildi' : (navigator.onLine ? 'hata' : 'bekliyor')
-    if (m.durum === 'iletildi') delete m.zarflar
+    if (m.durum === 'iletildi') { delete m.zarflar; bildirimGonder(m.kisi, m.metin) }
     await db.put('mesajlar', m)
   } finally {
     yayinlaniyor.delete(m.id)
@@ -258,8 +275,9 @@ async function zarfGeldi(w) {
 
   let r
   try { r = nip59.unwrapEvent(w, D.sk) } catch { return }   // mühür ve gönderen burada doğrulanır
-  if (r.kind !== 14 || typeof r.content !== 'string') return
-  if (getEventHash(r) !== r.id) return                       // sahte mesaj numarası
+  if (typeof r.content !== 'string' || getEventHash(r) !== r.id) return   // sahte mesaj numarası
+  if (r.kind === BILET_TURU) { await biletGeldi(r); return }
+  if (r.kind !== 14) return
   if (r.content.length > METIN_SINIR * 2) return
 
   const benden = r.pubkey === D.pk
@@ -288,6 +306,7 @@ async function zarfGeldi(w) {
   if (!k) {
     k = { pk: karsi, ad: gelenAd || 'Yeni kişi', adElle: false, eklendi: simdi, son_t: 0, son_metin: '', okunmamis: 0 }
     D.kisiler.set(karsi, k)
+    setTimeout(biletleriPaylas, 0)
   } else if (gelenAd && !k.adElle) {
     k.ad = gelenAd
   }
@@ -296,6 +315,167 @@ async function zarfGeldi(w) {
   await db.put('kisiler', k)
   if (D.aktif === karsi) sohbetCiz()
   listeCiz()
+}
+
+// ───────────────────────── Bildirimler ─────────────────────────
+// Her telefon kendi bildirim aboneliğini açar ve "bana bildirim şöyle gönderilir"
+// biletini şifreli kanaldan SADECE arkadaşlarına verir. Arkadaş mesaj atınca kendi
+// telefonu bildirimi şifreleyip aracıya verir, aracı Apple/Google'a iletir.
+const bildirimDestekli = () =>
+  'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && isSecureContext
+
+async function aboneligiHazirla(izinIste) {
+  if (!bildirimDestekli()) return 'desteklenmiyor'
+  let izin = Notification.permission
+  // Not: iPhone izni sadece dokunuşla açılan bu ilk adımda sorar, araya bekleme girmemeli
+  if (izin === 'default' && izinIste) izin = await Notification.requestPermission()
+  if (izin !== 'granted') return izin
+  const reg = await zamanAsimi(navigator.serviceWorker.ready, 15000)
+  if (!D.vapid) { D.vapid = await vapidOlustur(); await db.put('ayar', D.vapid, 'vapid') }
+  const bizim = vapidAcik(D.vapid)
+  let s = await reg.pushManager.getSubscription()
+  const eskiAnahtar = s?.options?.applicationServerKey
+  if (s && eskiAnahtar && b64u(new Uint8Array(eskiAnahtar)) !== b64u(bizim)) { await s.unsubscribe(); s = null }
+  if (!s) s = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: bizim })
+  const j = s.toJSON()
+  if (!D.abone || D.abone.endpoint !== j.endpoint || D.abone.keys?.p256dh !== j.keys?.p256dh) {
+    D.abone = { endpoint: j.endpoint, keys: { p256dh: j.keys.p256dh, auth: j.keys.auth } }
+    await db.put('ayar', D.abone, 'abone')
+  }
+  biletleriPaylas()
+  return 'granted'
+}
+
+function benimBiletim() {
+  return { adres: D.abone.endpoint, p256dh: D.abone.keys.p256dh, auth: D.abone.keys.auth,
+    vapid: { d: D.vapid.d, x: D.vapid.x, y: D.vapid.y } }
+}
+
+let biletPaylasiliyor = false, biletTekrar = false
+async function biletleriPaylas() {
+  if (!D.abone || !D.vapid || !D.havuz || !navigator.onLine) return
+  if (biletPaylasiliyor) { biletTekrar = true; return }
+  biletPaylasiliyor = true
+  try {
+    for (const k of [...D.kisiler.values()]) {
+      if (D.biletGonderildi[k.pk] === D.abone.endpoint) continue
+      const rumor = nip59.createRumor({ kind: BILET_TURU, content: JSON.stringify({ v: 1, ...benimBiletim() }),
+        created_at: now(), tags: [['p', k.pk]] }, D.sk)
+      const w = nip59.createWrap(nip59.createSeal(rumor, D.sk, k.pk), k.pk)
+      const sonuc = await Promise.allSettled(D.havuz.publish(D.roleler, w, { onauth: imzala }).map((p) => zamanAsimi(p, 15000)))
+      if (sonuc.some((x) => x.status === 'fulfilled')) {
+        D.biletGonderildi[k.pk] = D.abone.endpoint
+        await db.put('ayar', D.biletGonderildi, 'biletGonderildi')
+      }
+    }
+  } finally {
+    biletPaylasiliyor = false
+    if (biletTekrar) { biletTekrar = false; biletleriPaylas() }
+  }
+}
+
+function biletGecerli(b) {
+  try {
+    const u = new URL(b.adres)
+    const v = b.vapid || {}
+    return u.protocol === 'https:' && PUSH_SUNUCULARI.some((r) => r.test(u.hostname)) &&
+      /^[\w-]{86,88}$/.test(b.p256dh) && /^[\w-]{16,32}$/.test(b.auth) &&
+      [v.d, v.x, v.y].every((z) => typeof z === 'string' && /^[\w-]{42,44}$/.test(z))
+  } catch { return false }
+}
+
+async function biletGeldi(r) {
+  if (r.pubkey === D.pk) return
+  let b
+  try { b = JSON.parse(r.content) } catch { return }
+  if (!b || !biletGecerli(b)) return
+  const eski = D.biletler[r.pubkey]
+  if (eski && eski.t > r.created_at) return
+  D.biletler[r.pubkey] = { adres: b.adres, p256dh: b.p256dh, auth: b.auth,
+    vapid: { d: b.vapid.d, x: b.vapid.x, y: b.vapid.y }, t: r.created_at }
+  await db.put('ayar', D.biletler, 'biletler')
+  // Arkadaş bildirim açtı; bende açıksa ve ona henüz vermediysem benimkini de vereyim
+  if (D.kisiler.has(r.pubkey)) biletleriPaylas()
+  if ($('ayarlar').classList.contains('acik')) bildirimDurumCiz()
+}
+
+const kisalt = (s, n) => { const h = [...s]; return h.length > n ? h.slice(0, n).join('') + '…' : s }
+
+async function pushYolla(b, yuk) {
+  const zarf = await pushSifrele(b.p256dh, b.auth, JSON.stringify(yuk))
+  const yetki = await vapidYetki(b.adres, b.vapid)
+  const r = await zamanAsimi(fetch(D.araci, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ adres: b.adres, yetki, govde: b64u(zarf), ttl: 86400, aciliyet: 'high' }),
+  }), 15000)
+  const j = await r.json().catch(() => ({}))
+  return j.durum ?? (r.ok ? 0 : r.status)
+}
+
+async function bildirimGonder(pk, metin) {
+  const b = D.biletler[pk]
+  if (!b || !D.araci || D.araci.includes('ARACI_ADRESI')) return
+  try {
+    const durum = await pushYolla(b, { pk: D.pk, ad: D.ad, metin: kisalt(metin, 140) })
+    D.sonBildirim = { pk, durum }
+    if (durum === 404 || durum === 410) {          // arkadaş bildirimi kapatmış ya da uygulamayı silmiş
+      delete D.biletler[pk]
+      await db.put('ayar', D.biletler, 'biletler')
+    }
+  } catch (h) { console.warn('bildirim', h) }
+}
+
+async function kendimeDene() {
+  if (!D.abone || !D.vapid) return false
+  try {
+    const durum = await pushYolla({ ...benimBiletim() }, { pk: '', ad: 'YagiMesaj', metin: 'Bildirimler çalışıyor 🎉' })
+    return durum >= 200 && durum < 300
+  } catch { return false }
+}
+
+async function bildirimleriTemizle(pk) {
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration()
+    for (const n of (await reg?.getNotifications({ tag: pk })) || []) n.close()
+  } catch {}
+}
+
+function bildirimDurumCiz() {
+  const d = $('a-bildirim-durum'), b1 = $('a-bildirim'), b2 = $('a-bildirim-dene')
+  const ios = iosBilgi()
+  b1.hidden = true; b2.hidden = true
+  if (!bildirimDestekli()) {
+    if (ios && !ios.kurulu) {
+      d.textContent = 'iPhone\'da bildirim sadece ana ekrana eklenmiş uygulamada çalışır.'
+      b1.textContent = 'Ana ekrana nasıl eklenir'; b1.hidden = false; b1.onclick = kurAc
+    } else d.textContent = 'Bu tarayıcı bildirimleri desteklemiyor.'
+    return
+  }
+  const izin = Notification.permission
+  if (izin === 'denied') {
+    d.textContent = 'Bildirim izni kapalı. Telefonun ayarlarından YagiMesaj\'a bildirim izni ver, sonra uygulamayı yeniden aç.'
+    return
+  }
+  if (izin === 'granted' && D.abone) {
+    const acik = [...D.kisiler.keys()].filter((pk) => D.biletler[pk]).length
+    d.textContent = `Açık. ${D.kisiler.size ? `Arkadaşlarından ${acik}/${D.kisiler.size} kişi de açmış; sadece açanlara bildirim gider.` : ''}`
+    b2.hidden = false
+    return
+  }
+  d.textContent = 'Kapalı. Açarsan uygulama kapalıyken de mesaj gelince haberin olur.'
+  b1.textContent = 'Bildirimleri aç'; b1.hidden = false
+  b1.onclick = () => bildirimAcDokunus()
+}
+
+async function bildirimAcDokunus() {
+  let sonuc
+  try { sonuc = await aboneligiHazirla(true) } catch (h) { console.warn(h); sonuc = 'hata' }
+  if (sonuc === 'granted') tost('Bildirimler açık 🔔')
+  else if (sonuc === 'denied') tost('İzin verilmedi. Telefon ayarlarından açabilirsin.')
+  else if (sonuc !== 'default') tost('Bildirim açılamadı, biraz sonra tekrar dene')
+  $('ipucu').classList.remove('acik')
+  if ($('ayarlar').classList.contains('acik')) bildirimDurumCiz()
+  else ipucuGoster()
 }
 
 // ───────────────────────── Kişiler ─────────────────────────
@@ -326,6 +506,7 @@ async function kisiEkle({ pk, ad }, elleAd = '') {
     D.kisiler.set(pk, k)
     await db.put('kisiler', k)
     tost(`${k.ad} eklendi`)
+    biletleriPaylas()
   }
   listeCiz()
   sohbetAc(pk)
@@ -428,6 +609,7 @@ async function sohbetAc(pk) {
   $('s-ad').textContent = k.ad
   avatarYap($('s-avatar'), k)
   if (k.okunmamis) { k.okunmamis = 0; await db.put('kisiler', k); listeCiz() }
+  bildirimleriTemizle(pk)
   baglantiGoster()
   await sohbetCiz(true)
 }
@@ -587,6 +769,7 @@ function ayarlarAc() {
   $('a-anahtar-goster').textContent = 'Göster'
   $('a-surum').textContent = `YagiMesaj ${SURUM}`
   rolelerCiz()
+  bildirimDurumCiz()
 }
 function rolelerCiz() {
   const kutu = $('a-roleler')
@@ -720,22 +903,23 @@ function kurGerekli() {
 
 function ipucuGoster() {
   const ios = iosBilgi()
-  const kurulu = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone
-  const kapatildi = localStorage.getItem('ipucuKapandi') === '1'
+  const kurulu = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone || ios?.kurulu
   const kutu = $('ipucu'), m = $('ipucu-metin')
-  if (kurulu || kapatildi) return
-  if (ios) {
-    if (ios.kurulu) return
-    m.innerHTML = '<b>Ana ekrana eklemedin.</b> Eklemezsen Safari bir süre sonra mesajlarını silebilir. <b>Nasıl eklenir →</b>'
-    kutu.classList.add('acik')
-    kutu.onclick = (e) => { if (e.target.id !== 'ipucu-kapat') kurAc() }
-  } else if (D.kurulumOlayi) {
-    m.innerHTML = '<b>Uygulama olarak yükle</b> — ana ekranında ikonuyla dursun.'
-    kutu.classList.add('acik')
-    kutu.onclick = async (e) => {
-      if (e.target.id === 'ipucu-kapat') return
+  kutu.classList.remove('acik'); kutu.onclick = null
+  const goster = (tur, html, is) => {
+    kutu.dataset.tur = tur; m.innerHTML = html; kutu.classList.add('acik')
+    kutu.onclick = (e) => { if (e.target.id !== 'ipucu-kapat') is() }
+  }
+  // 1) önce kurulum (iPhone'da bildirim de buna bağlı)
+  if (!kurulu && localStorage.getItem('ipucuKapandi') !== '1') {
+    if (ios) return goster('kurulum', '<b>Ana ekrana eklemedin.</b> Eklemezsen Safari bir süre sonra mesajlarını silebilir, bildirim de gelmez. <b>Nasıl eklenir →</b>', kurAc)
+    if (D.kurulumOlayi) return goster('kurulum', '<b>Uygulama olarak yükle</b> — ana ekranında ikonuyla dursun.', () => {
       D.kurulumOlayi.prompt(); D.kurulumOlayi = null; kutu.classList.remove('acik')
-    }
+    })
+  }
+  // 2) sonra bildirim
+  if (bildirimDestekli() && Notification.permission === 'default' && localStorage.getItem('bildirimIpucuKapandi') !== '1') {
+    return goster('bildirim', '🔔 <b>Bildirimleri aç</b> — uygulama kapalıyken de mesaj gelince haberin olsun. <b>Aç →</b>', bildirimAcDokunus)
   }
 }
 
@@ -774,7 +958,17 @@ function olaylariBagla() {
     $('kur-ok').classList.remove('acik')
     if (D.pk) { ekranAc('liste'); listeCiz() } else ekranAc('karsilama')
   }
-  $('ipucu-kapat').onclick =(e) => { e.stopPropagation(); $('ipucu').classList.remove('acik'); localStorage.setItem('ipucuKapandi', '1') }
+  $('ipucu-kapat').onclick = (e) => {
+    e.stopPropagation(); $('ipucu').classList.remove('acik')
+    localStorage.setItem($('ipucu').dataset.tur === 'bildirim' ? 'bildirimIpucuKapandi' : 'ipucuKapandi', '1')
+  }
+  $('a-bildirim-dene').onclick = async () => {
+    $('a-bildirim-dene').disabled = true
+    tost('Deneme bildirimi gönderiliyor…')
+    const ok = await kendimeDene()
+    $('a-bildirim-dene').disabled = false
+    tost(ok ? 'Gönderildi. Birkaç saniye içinde bildirim gelmeli.' : 'Gönderilemedi. İnternetini kontrol edip tekrar dene.')
+  }
 
   // sohbet
   $('s-geri').onclick = () => { ekranAc('liste'); listeCiz() }
@@ -826,6 +1020,7 @@ function olaylariBagla() {
     if (!await sor('Her şeyi sil', 'Bu cihazdaki hesabın, arkadaşların ve mesajların silinecek.', 'Devam', true)) return
     if (!await sor('Emin misin?', 'Kurtarma anahtarını kaydetmediysen geri dönüşü yok.', 'Sil', true)) return
     try { D.abonelik?.close() } catch {}
+    try { await (await navigator.serviceWorker?.getRegistration())?.pushManager?.getSubscription().then((a) => a?.unsubscribe()) } catch {}
     _db.close()
     await new Promise((ok) => { const r = indexedDB.deleteDatabase('yagimesaj'); r.onsuccess = r.onerror = r.onblocked = ok })
     localStorage.clear()
@@ -863,14 +1058,21 @@ function basla() {
   bekleyenleriGonder()
   ipucuGoster()
   linktenEkle()
+  if (bildirimDestekli() && Notification.permission === 'granted') aboneligiHazirla(false).catch((h) => console.warn('abonelik', h))
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {})
 }
 
 async function ana() {
   olaylariBagla()
-  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  if ('serviceWorker' in navigator && isSecureContext) {
     navigator.serviceWorker.register('sw.js').catch(() => {})
+    navigator.serviceWorker.addEventListener('message', (e) => {
+      if (e.data?.tip === 'sohbetAc' && D.kisiler.has(e.data.pk)) sohbetAc(e.data.pk)
+    })
   }
+  D.araci = araciAdresi()
+  const acilacak = (location.hash.match(/^#sohbet=([0-9a-f]{64})$/) || [])[1]
+  if (acilacak) history.replaceState(null, '', location.pathname + location.search)
   try {
     await dbAc()
   } catch (h) {
@@ -878,7 +1080,7 @@ async function ana() {
     return
   }
   if (location.hash.includes('ekle=')) D.davetLinki = location.href
-  if (await kimlikYukle()) basla()
+  if (await kimlikYukle()) { basla(); if (acilacak && D.kisiler.has(acilacak)) sohbetAc(acilacak) }
   else ekranAc('karsilama')
   if (kurGerekli()) kurAc()
 }
@@ -886,4 +1088,4 @@ async function ana() {
 ana()
 
 // test ve hata ayıklama için (konsoldan durum görmek)
-window.__yagimesaj = { D, db, kodCoz, npub, paylasimLinki, bagliSayisi, SURUM }
+window.__yagimesaj = { D, db, kodCoz, npub, paylasimLinki, bagliSayisi, SURUM, aboneligiHazirla, biletleriPaylas }

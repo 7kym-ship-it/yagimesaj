@@ -9,10 +9,12 @@ Sunucusuz, uçtan uca şifreli mesajlaşma. iPhone, Android ve bilgisayarda tara
 - **Kendi sunucusu yok.** Zarflar herkese açık, ücretsiz Nostr posta noktalarına (röle) bırakılır. Röle zarfın içini göremez; kimin kime yazdığını da göremez. Mesaj aynı anda 6 röleye gider, biri çökse de diğerleri taşır.
 - **Arkadaşın kapalıysa** zarf rölede bekler, uygulamayı açınca gelir.
 - **Kurtarma anahtarı** ile hesap ve mesajlar başka cihazda geri yüklenir.
+- **Bildirimler:** Bildirimi açan kişinin telefonu, "bana bildirim şöyle gönderilir" biletini şifreli kanaldan sadece arkadaşlarına verir. Arkadaşı mesaj atınca bildirim onun telefonunda şifrelenir; küçük bir aracı (`arac/bildirim-araci.js`, Cloudflare Workers) bu kilitli zarfı Apple/Google'a iletir. Aracı hiçbir şey saklamaz, içeriği göremez.
 
 ## Bilinen sınırlar (ilk sürüm)
 
-- Uygulama tamamen kapalıyken bildirim gelmez; açınca mesajlar düşer.
+- iPhone'da bildirim sadece ana ekrana eklenmiş uygulamada çalışır (Apple'ın kuralı).
+- Bildirim, sadece bildirimi açmış arkadaşlara gider.
 - iPhone'da Safari sekmesinde bırakılırsa Safari bir süre kullanılmayan sitelerin verisini silebilir. **Ana Ekrana Ekle** ile kurulduğunda bu olmaz. Yine de kurtarma anahtarını kaydedin.
 
 Kullanılan kütüphanelerin lisansları: `lib/LISANSLAR.txt`

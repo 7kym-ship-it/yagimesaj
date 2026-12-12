@@ -1,0 +1,36 @@
+import { chromium } from '/opt/npm-tools/node_modules/playwright/index.mjs'
+const URL_ = 'http://localhost:8080/?roleler=ws://localhost:7777'
+const t = await chromium.launch({ executablePath: '/opt/pw-browsers/chromium-1243/chrome-linux64/chrome' })
+const iphone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1'
+const ayar = { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, locale: 'tr-TR', colorScheme: 'dark', userAgent: iphone }
+const bA = await t.newContext(ayar), bB = await t.newContext(ayar)
+for (const b of [bA, bB]) await b.addInitScript(() => localStorage.setItem('kurGec', '1'))
+const A = await bA.newPage(), B = await bB.newPage()
+const bekle = (ms) => new Promise((r) => setTimeout(r, ms))
+for (const [s, ad] of [[A, 'Yağız'], [B, 'Elif']]) { await s.goto(URL_); await s.fill('#k-ad', ad); await s.click('#k-basla'); await s.waitForSelector('#liste.acik') }
+await A.screenshot({ path: 'goruntu/k1-bos-liste-ipucu.png' })
+const link = await A.evaluate(() => window.__yagimesaj.paylasimLinki())
+await B.click('#l-ekle'); await B.click('.sekme[data-bolum="yapistir"]'); await B.fill('#yapistir-alan', link); await B.click('#yapistir-ekle')
+await B.waitForSelector('#sohbet.acik')
+const yaz = async (s, m) => { await s.fill('#s-metin', m); await s.click('#s-gonder'); await bekle(350) }
+await yaz(B, 'Yağız! Bu uygulamayı sen mi yaptın?')
+await bekle(1200)
+await A.click('#kisiler .kisi'); await bekle(500)
+await yaz(A, 'Evet 😎 Sunucusu bile yok')
+await yaz(A, 'Yazdıklarımızı ikimizden başka kimse okuyamıyor')
+await bekle(1000)
+await yaz(B, 'Ciddi misin? Nasıl ya')
+await yaz(B, 'Ben İzmir\'deyim sen İstanbul\'dasın, nasıl buluyor birbirimizi')
+await bekle(1200)
+await yaz(A, 'Mesaj kilitli bir zarfa konup ortak posta kutularına bırakılıyor. Anahtarı sadece sende var.')
+await bekle(1200)
+await A.screenshot({ path: 'goruntu/k2-sohbet-A.png' })
+await B.screenshot({ path: 'goruntu/k3-sohbet-B.png' })
+await A.click('#s-geri'); await bekle(300); await A.screenshot({ path: 'goruntu/k4-liste.png' })
+await A.click('#l-ayarlar'); await bekle(3200); await A.screenshot({ path: 'goruntu/k5-ayarlar.png' })
+// açık tema ayarlar (düzeltme kontrolü)
+const cC = await t.newContext({ ...ayar, colorScheme: 'light' }); await cC.addInitScript(() => localStorage.setItem('kurGec', '1')); const C = await cC.newPage()
+await C.goto(URL_); await C.fill('#k-ad', 'Test'); await C.click('#k-basla'); await C.waitForSelector('#liste.acik')
+await C.click('#l-ayarlar'); await bekle(500); await C.screenshot({ path: 'goruntu/k6-ayarlar-acik.png' })
+await t.close()
+console.log('tamam')

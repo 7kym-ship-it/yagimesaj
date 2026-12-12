@@ -3,21 +3,29 @@
 // Nostr rölelerine bırakılır. Röle zarfın içini de, gerçek göndereni de göremez.
 import {
   generateSecretKey, getPublicKey, finalizeEvent, getEventHash,
-  SimplePool, nip19, nip59, bytesToHex, hexToBytes,
+  SimplePool, nip19, nip44, nip59, bytesToHex, hexToBytes,
 } from './lib/nostr.js'
 import { vapidOlustur, vapidAcik, vapidYetki, pushSifrele, b64u } from './bildirim.js'
 
-const SURUM = '0.2.0'
-// Türkiye'den ölçüldü (Aralık 2026): hepsi şifreli zarfı kabul edip geri veriyor.
-// Elenenler: relay.damus.io (bağlanamadı), relay.nostr.net (okumada standart dışı
-// kimlik isteği), relay.0xchat.com, nostr.oxtr.dev, relay.nostr.band (erişilemedi).
+const SURUM = '0.3.0'
+// Türkiye'den ölçüldü (13 Aralık 2026): hepsi kimliği her seferinde değişen şifreli zarfı
+// kabul edip '#p' aramasıyla geri veriyor. Elenenler: relay.damus.io, relay.0xchat.com,
+// nostr.oxtr.dev (bağlanamadı), relay.nostr.net (standart dışı kimlik isteği),
+// offchain.pub ve nostr.bitcoiner.social (artık tanımadığı göndericiyi reddediyor),
+// yabu.me (Türkiye'yi engelliyor), nostr.wine / nostr.land (ücretli).
 const VARSAYILAN_ROLELER = [
   'wss://relay.primal.net',
   'wss://relay.snort.social',
   'wss://nostr.mom',
   'wss://nos.lol',
-  'wss://offchain.pub',
-  'wss://nostr.bitcoiner.social',
+  'wss://relay.nos.social',
+  'wss://nostr.data.haus',
+  'wss://nostr.sathoarder.com',
+]
+// ~60KB'lık zarfı kabul edenler (primal 32KB üstü şifreli zarfı reddediyor). Fotoğraf parçaları buradan gider.
+const BUYUK_ROLELER = [
+  'wss://relay.snort.social', 'wss://nos.lol', 'wss://nostr.mom', 'wss://relay.nos.social',
+  'wss://nostr.data.haus', 'wss://nostr.sathoarder.com',
 ]
 const IKI_GUN = 2 * 24 * 3600          // zarf zamanları gizlilik için en çok 2 gün geriye kaydırılır
 const AD_SINIR = 32
@@ -26,6 +34,14 @@ const METIN_SINIR = 4000
 const VARSAYILAN_ARACI = 'https://hidden-limit-82ad.yagimesaj.workers.dev/'
 // Şifreli kanaldan arkadaşa giden "bana bildirim böyle gönderilir" bileti (mesaj değil, listede görünmez)
 const BILET_TURU = 7101
+// Fotoğraf: imzalı "içindekiler" mesajı + ayrı şifreli parçalar. Parçaların doğruluğu
+// içindekilerdeki parmak izleriyle (SHA-256) kontrol edilir, bu yüzden parçalar imzasız olabilir.
+const FOTO_TURU = 7102
+const PARCA_ISARET = 'yp1'
+const PARCA_BOY = 40700          // base64 karakter: şifreli zarf 64KB röle sınırının altında kalsın (~55KB)
+const FOTO_HEDEF = 320 * 1024    // küçültme hedefi
+const FOTO_AZAMI_BAYT = 900 * 1024
+const FOTO_AZAMI_PARCA = 30
 const PUSH_SUNUCULARI = [/^fcm\.googleapis\.com$/, /(^|\.)push\.apple\.com$/, /^updates\.push\.services\.mozilla\.com$/, /\.notify\.windows\.com$/]
 
 const now = () => Math.floor(Date.now() / 1000)
@@ -35,13 +51,20 @@ const $ = (id) => document.getElementById(id)
 let _db
 function dbAc() {
   return new Promise((ok, red) => {
-    const r = indexedDB.open('yagimesaj', 1)
-    r.onupgradeneeded = () => {
+    const r = indexedDB.open('yagimesaj', 2)
+    r.onupgradeneeded = (e) => {
       const d = r.result
-      d.createObjectStore('ayar')
-      d.createObjectStore('kisiler', { keyPath: 'pk' })
-      d.createObjectStore('mesajlar', { keyPath: 'id' }).createIndex('kisi_t', ['kisi', 't'])
-      d.createObjectStore('zarflar')
+      if (e.oldVersion < 1) {
+        d.createObjectStore('ayar')
+        d.createObjectStore('kisiler', { keyPath: 'pk' })
+        d.createObjectStore('mesajlar', { keyPath: 'id' }).createIndex('kisi_t', ['kisi', 't'])
+        d.createObjectStore('zarflar')
+      }
+      if (e.oldVersion < 2) {
+        d.createObjectStore('gorseller')                  // mesaj numarası → fotoğraf (Blob)
+        d.createObjectStore('parcalar')                   // "f:i" → { v: base64, t }
+        d.createObjectStore('fotolar', { keyPath: 'f' })  // fotoğraf numarası → mesaj numarası
+      }
     }
     r.onsuccess = () => { _db = r.result; ok() }
     r.onerror = () => red(r.error)
@@ -61,6 +84,8 @@ const db = {
   get: (depo, k) => islem(depo, 'readonly', (s) => s.get(k)),
   put: (depo, v, k) => islem(depo, 'readwrite', (s) => (k === undefined ? s.put(v) : s.put(v, k))),
   all: (depo) => islem(depo, 'readonly', (s) => s.getAll()),
+  del: (depo, k) => islem(depo, 'readwrite', (s) => s.delete(k)),
+  anahtarlar: (depo, aralik) => islem(depo, 'readonly', (s) => s.getAllKeys(aralik)),
   sohbet: (pk) => islem('mesajlar', 'readonly', (s) =>
     s.index('kisi_t').getAll(IDBKeyRange.bound([pk, -Infinity], [pk, Infinity]))),
 }
@@ -240,6 +265,7 @@ async function yayinla(m) {
   yayinlaniyor.add(m.id)
   try {
     if (m.durum !== 'gonderiliyor') { m.durum = 'gonderiliyor'; sohbetCiz() }
+    if (m.tur === 'foto') { await fotoYayinla(m); sohbetCiz(); return }
     const [ona, bana] = m.zarflar
     const onaSonuc = Promise.allSettled(D.havuz.publish(D.roleler, ona, { onauth: imzala }).map((p) => zamanAsimi(p, 15000)))
     Promise.allSettled(D.havuz.publish(D.roleler, bana, { onauth: imzala })).catch(() => {})
@@ -273,12 +299,20 @@ async function zarfGeldi(w) {
   if (await db.get('zarflar', w.id)) return
   await db.put('zarflar', 1, w.id)
 
+  // Fotoğraf parçası mı? (mühürsüz; doğruluğu içindekilerdeki parmak iziyle kontrol edilir)
+  let ic
+  try { ic = JSON.parse(nip44.decrypt(w.content, nip44.getConversationKey(D.sk, w.pubkey))) } catch { return }
+  if (ic && ic.t === PARCA_ISARET) { await parcaGeldi(ic); return }
+
   let r
   try { r = nip59.unwrapEvent(w, D.sk) } catch { return }   // mühür ve gönderen burada doğrulanır
   if (typeof r.content !== 'string' || getEventHash(r) !== r.id) return   // sahte mesaj numarası
   if (r.kind === BILET_TURU) { await biletGeldi(r); return }
-  if (r.kind !== 14) return
-  if (r.content.length > METIN_SINIR * 2) return
+  let foto = null
+  if (r.kind === FOTO_TURU) {
+    foto = fotoIcindekiler(r.content)
+    if (!foto) return
+  } else if (r.kind !== 14 || r.content.length > METIN_SINIR * 2) return
 
   const benden = r.pubkey === D.pk
   const pEtiketi = (r.tags.find((t) => t[0] === 'p') || [])[1]
@@ -291,15 +325,17 @@ async function zarfGeldi(w) {
 
   const varolan = await db.get('mesajlar', r.id)
   if (varolan) {
-    if (benden && varolan.durum !== 'iletildi') {
+    if (benden && varolan.durum !== 'iletildi' && !foto) {
       varolan.durum = 'iletildi'; delete varolan.zarflar
       await db.put('mesajlar', varolan); sohbetCiz()
     }
     return
   }
-  const m = { id: r.id, kisi: karsi, benden, metin: r.content, t, ms: msOku(r, t),
+  const m = { id: r.id, kisi: karsi, benden, metin: foto ? '📷 Fotoğraf' : r.content, t, ms: msOku(r, t),
     durum: benden ? 'iletildi' : 'alindi' }
+  if (foto) { m.tur = 'foto'; m.foto = { ...foto, gelen: 0, hazir: false } }
   await db.put('mesajlar', m)
+  if (foto) await db.put('fotolar', { f: foto.f, mesajId: m.id, tamam: false })
 
   const gelenAd = benden ? '' : adTemizle((r.tags.find((x) => x[0] === 'ad') || [])[1])
   let k = D.kisiler.get(karsi)
@@ -315,6 +351,209 @@ async function zarfGeldi(w) {
   await db.put('kisiler', k)
   if (D.aktif === karsi) sohbetCiz()
   listeCiz()
+  if (foto) fotoBirlestir(foto.f)
+}
+
+// ───────────────────────── Fotoğraflar ─────────────────────────
+const HEX = (n) => new RegExp(`^[0-9a-f]{${n}}$`)
+const TIPLER = ['image/jpeg', 'image/webp', 'image/png']
+
+function fotoIcindekiler(metin) {
+  let v
+  try { v = JSON.parse(metin) } catch { return null }
+  const tam = (x, a, b) => Number.isInteger(x) && x >= a && x <= b
+  if (!v || typeof v !== 'object' || !HEX(32).test(v.f) || !TIPLER.includes(v.tip) || !HEX(64).test(v.sha) ||
+    !tam(v.w, 1, 10000) || !tam(v.h, 1, 10000) || !tam(v.boyut, 1, FOTO_AZAMI_BAYT) ||
+    !Array.isArray(v.parcalar) || !tam(v.parcalar.length, 1, FOTO_AZAMI_PARCA) ||
+    !v.parcalar.every((x) => HEX(64).test(x))) return null
+  return { f: v.f, tip: v.tip, w: v.w, h: v.h, boyut: v.boyut, sha: v.sha, parcalar: v.parcalar }
+}
+
+async function parcaGeldi(ic) {
+  if (!HEX(32).test(ic.f) || !Number.isInteger(ic.i) || ic.i < 0 || ic.i >= FOTO_AZAMI_PARCA ||
+    typeof ic.v !== 'string' || ic.v.length > PARCA_BOY || !/^[A-Za-z0-9+/]*={0,2}$/.test(ic.v)) return
+  // Anahtar parmak izini de içerir: aynı numaranın bozuk bir kopyası doğrusunu engelleyemez
+  const anahtar = `${ic.f}:${String(ic.i).padStart(2, '0')}:${(await sha256(ic.v)).slice(0, 16)}`
+  if (await db.get('parcalar', anahtar)) return
+  if ((await db.anahtarlar('parcalar', IDBKeyRange.bound(ic.f + ':', ic.f + ':~'))).length >= FOTO_AZAMI_PARCA * 2) return
+  await db.put('parcalar', { v: ic.v, t: now() }, anahtar)
+  fotoBirlestir(ic.f)
+}
+
+const sha256 = async (veri) => bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256',
+  typeof veri === 'string' ? new TextEncoder().encode(veri) : veri)))
+function b64yap(u) {
+  let s = ''
+  for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000))
+  return btoa(s)
+}
+function b64coz(s) {
+  const h = atob(s), u = new Uint8Array(h.length)
+  for (let i = 0; i < h.length; i++) u[i] = h.charCodeAt(i)
+  return u
+}
+
+const birlesiyor = new Set(), birlesimTekrar = new Set()
+async function fotoBirlestir(f) {
+  if (birlesiyor.has(f)) { birlesimTekrar.add(f); return }
+  birlesiyor.add(f)
+  try {
+    const kayit = await db.get('fotolar', f)
+    if (!kayit || kayit.tamam) {
+      if (kayit?.tamam) for (const a of await db.anahtarlar('parcalar', IDBKeyRange.bound(f + ':', f + ':~'))) await db.del('parcalar', a)
+      return
+    }
+    const m = await db.get('mesajlar', kayit.mesajId)
+    if (!m?.foto) return
+    const n = m.foto.parcalar.length
+    const anahtarlar = await db.anahtarlar('parcalar', IDBKeyRange.bound(f + ':', f + ':~'))
+    // her numara için içindekilerdeki parmak iziyle eşleşen kopyayı seç
+    const secilen = []
+    for (let i = 0; i < n; i++) {
+      const on = `${f}:${String(i).padStart(2, '0')}:${m.foto.parcalar[i].slice(0, 16)}`
+      if (anahtarlar.includes(on)) secilen[i] = on
+    }
+    const gelen = secilen.filter(Boolean).length
+    if (gelen !== m.foto.gelen) {
+      m.foto.gelen = gelen; await db.put('mesajlar', m)
+      if (D.aktif === m.kisi) sohbetCiz()
+    }
+    if (gelen < n) return
+    const parcalar = []
+    for (let i = 0; i < n; i++) {
+      const p = await db.get('parcalar', secilen[i])
+      if (!p) return
+      if (await sha256(p.v) !== m.foto.parcalar[i]) { await db.del('parcalar', secilen[i]); return }
+      parcalar.push(p.v)
+    }
+    const bayt = b64coz(parcalar.join(''))
+    if (bayt.length !== m.foto.boyut || await sha256(bayt) !== m.foto.sha) return
+    await db.put('gorseller', new Blob([bayt], { type: m.foto.tip }), m.id)
+    m.foto.hazir = true; m.foto.gelen = n
+    await db.put('mesajlar', m)
+    kayit.tamam = true
+    await db.put('fotolar', kayit)
+    for (const a of anahtarlar) await db.del('parcalar', a)
+    if (D.aktif === m.kisi) sohbetCiz()
+  } finally {
+    birlesiyor.delete(f)
+    if (birlesimTekrar.delete(f)) fotoBirlestir(f)
+  }
+}
+
+function fotoRoleleri() {
+  if (yerelMi() && new URLSearchParams(location.search).get('roleler')) return { ona: D.roleler, bana: D.roleler }
+  const b = BUYUK_ROLELER.filter((r) => D.roleler.some((x) => adresAyni(x, r)))
+  return { ona: b.slice(0, 4), bana: b.length > 4 ? b.slice(4) : b.slice(0, 2) }
+}
+
+// Fotoğrafı yön bilgisine uygun çevirip küçült, JPEG yap
+async function fotoHazirla(dosya) {
+  if (dosya.type && !dosya.type.startsWith('image/')) throw new Error('Bu bir fotoğraf değil')
+  const url = URL.createObjectURL(dosya)
+  try {
+    const img = new Image()
+    img.src = url
+    try { await img.decode() } catch { throw new Error('Bu fotoğraf açılamadı') }
+    const W = img.naturalWidth, H = img.naturalHeight
+    if (!W || !H) throw new Error('Bu fotoğraf açılamadı')
+    let enBuyuk = 1600, kalite = 0.8, son = null
+    for (let deneme = 0; deneme < 6; deneme++) {
+      const oran = Math.min(1, enBuyuk / Math.max(W, H))
+      const w = Math.max(1, Math.round(W * oran)), h = Math.max(1, Math.round(H * oran))
+      const c = document.createElement('canvas'); c.width = w; c.height = h
+      const x = c.getContext('2d')
+      x.fillStyle = '#fff'; x.fillRect(0, 0, w, h)    // saydam PNG'ler siyah olmasın
+      x.drawImage(img, 0, 0, w, h)
+      const blob = await new Promise((ok) => c.toBlob(ok, 'image/jpeg', kalite))
+      if (blob && blob.type === 'image/jpeg') son = { blob, w, h }
+      if (son && son.blob.size <= FOTO_HEDEF) return son
+      kalite = Math.max(0.55, kalite - 0.08); enBuyuk = Math.round(enBuyuk * 0.82)
+    }
+    if (son && son.blob.size <= FOTO_AZAMI_BAYT) return son
+    throw new Error('Fotoğraf çok büyük')
+  } finally { URL.revokeObjectURL(url) }
+}
+
+// Mühürsüz parça zarfı: içi sadece alıcının açabileceği şekilde şifreli, dışı rastgele kimlikle imzalı
+function parcaZarfi(alici, f, i, v) {
+  const sk = generateSecretKey()
+  const icerik = nip44.encrypt(JSON.stringify({ t: PARCA_ISARET, f, i, v }), nip44.getConversationKey(sk, alici))
+  return finalizeEvent({ kind: 1059, created_at: now() - Math.floor(Math.random() * IKI_GUN),
+    tags: [['p', alici]], content: icerik }, sk)
+}
+
+async function fotoGonder(karsi, dosya) {
+  let hazir
+  try { hazir = await fotoHazirla(dosya) } catch (h) { tost(h.message || 'Fotoğraf açılamadı'); return }
+  const bayt = new Uint8Array(await hazir.blob.arrayBuffer())
+  const b64 = b64yap(bayt)
+  const parcalar = []
+  for (let i = 0; i < b64.length; i += PARCA_BOY) parcalar.push(b64.slice(i, i + PARCA_BOY))
+  if (parcalar.length > FOTO_AZAMI_PARCA) { tost('Fotoğraf çok büyük'); return }
+  const f = bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
+  const foto = { f, tip: 'image/jpeg', w: hazir.w, h: hazir.h, boyut: bayt.length, sha: await sha256(bayt),
+    parcalar: await Promise.all(parcalar.map(sha256)) }
+  const ms = Date.now()
+  const rumor = nip59.createRumor({ kind: FOTO_TURU, content: JSON.stringify({ v: 1, ...foto }),
+    created_at: Math.floor(ms / 1000), tags: [['p', karsi], ['ad', D.ad], ['ms', String(ms)]] }, D.sk)
+  const bas = [nip59.createWrap(nip59.createSeal(rumor, D.sk, karsi), karsi),
+    nip59.createWrap(nip59.createSeal(rumor, D.sk, D.pk), D.pk)]
+  const ona = parcalar.map((v, i) => parcaZarfi(karsi, f, i, v))
+  const bana = parcalar.map((v, i) => parcaZarfi(D.pk, f, i, v))
+  for (const w of [bas[1], ...bana]) { D.gorulen.add(w.id); await db.put('zarflar', 1, w.id) }
+  await db.put('gorseller', hazir.blob, rumor.id)
+  await db.put('fotolar', { f, mesajId: rumor.id, tamam: true })
+  const m = { id: rumor.id, kisi: karsi, benden: true, tur: 'foto', metin: '📷 Fotoğraf',
+    foto: { ...foto, gelen: parcalar.length, hazir: true }, t: rumor.created_at, ms: msOku(rumor, rumor.created_at),
+    durum: 'gonderiliyor', ilerleme: 0, zarflar: { bas, ona, bana, giden: [] } }
+  await db.put('mesajlar', m)
+  const k = D.kisiler.get(karsi)
+  if (k) { k.son_t = m.t; k.son_metin = 'Sen: 📷 Fotoğraf'; await db.put('kisiler', k) }
+  sonaKaydir = true
+  sohbetCiz(); listeCiz()
+  await yayinla(m)
+}
+
+async function fotoYayinla(m) {
+  const z = m.zarflar
+  const { ona: rOna, bana: rBana } = fotoRoleleri()
+  const yolla = async (w, roleler) => (await Promise.allSettled(
+    D.havuz.publish(roleler, w, { onauth: imzala }).map((p) => zamanAsimi(p, 25000)))).some((x) => x.status === 'fulfilled')
+  const toplam = z.ona.length + 1
+  // 1) parçalar, üçer üçer
+  const kalan = z.ona.map((_, i) => i).filter((i) => !z.giden.includes(i))
+  for (let k = 0; k < kalan.length && navigator.onLine; k += 3) {
+    const grup = kalan.slice(k, k + 3)
+    const sonuc = await Promise.all(grup.map((i) => yolla(z.ona[i], rOna)))
+    grup.forEach((i, j) => { if (sonuc[j]) z.giden.push(i) })
+    m.ilerleme = z.giden.length / toplam
+    await db.put('mesajlar', m); sohbetCiz()
+  }
+  // 2) içindekiler (parçalar yerine ulaştıktan sonra, alıcı hepsini bir arada bulsun)
+  if (z.giden.length === z.ona.length && navigator.onLine && await yolla(z.bas[0], D.roleler)) {
+    // 3) kendime kopya (başka cihazda geri yükleme için; sonucu beklenmez)
+    for (const w of z.bana) D.havuz.publish(rBana, w, { onauth: imzala }).forEach((p) => p.catch(() => {}))
+    D.havuz.publish(D.roleler, z.bas[1], { onauth: imzala }).forEach((p) => p.catch(() => {}))
+    m.durum = 'iletildi'; delete m.zarflar; delete m.ilerleme
+    await db.put('mesajlar', m)
+    bildirimGonder(m.kisi, '📷 Fotoğraf')
+  } else {
+    m.durum = navigator.onLine ? 'hata' : 'bekliyor'
+    await db.put('mesajlar', m)
+  }
+}
+
+// Sahibi hiç gelmeyen parçaları 4 gün sonra temizle
+async function eskiParcalariSil() {
+  const sinir = now() - 4 * 86400
+  for (const a of await db.anahtarlar('parcalar')) {
+    const p = await db.get('parcalar', a)
+    if (p && p.t < sinir) {
+      const k = await db.get('fotolar', a.split(':')[0])
+      if (!k || k.tamam) await db.del('parcalar', a)
+    }
+  }
 }
 
 // ───────────────────────── Bildirimler ─────────────────────────
@@ -641,7 +880,9 @@ function sohbetCiz(zorlaAsagi = false) {
       satir.className = 'balon-satir ' + (m.benden ? 'ben' : 'onu')
       satir.dataset.id = m.id
       const b = document.createElement('div'); b.className = 'balon'
-      const yazi = document.createElement('span'); yazi.textContent = m.metin
+      const yazi = m.tur === 'foto' ? fotoKutusu(m) : document.createElement('span')
+      if (m.tur === 'foto') b.classList.add('foto-balon')
+      else yazi.textContent = m.metin
       const alt = document.createElement('div'); alt.className = 'alt'
       const saat = document.createElement('span'); saat.textContent = saatFmt.format(new Date(m.t * 1000))
       alt.append(saat)
@@ -675,6 +916,62 @@ function sohbetCiz(zorlaAsagi = false) {
     sonaKaydir = false
     bitti()
   }))
+}
+
+// Fotoğrafların ekrandaki adresleri (her çizimde yeniden üretmeyelim)
+const gorselAdres = new Map(), gorselYukleniyor = new Set()
+function gorselUrl(m) {
+  if (gorselAdres.has(m.id)) return gorselAdres.get(m.id)
+  if (!m.foto?.hazir || gorselYukleniyor.has(m.id)) return null
+  gorselYukleniyor.add(m.id)
+  db.get('gorseller', m.id).then((blob) => {
+    gorselYukleniyor.delete(m.id)
+    if (blob) { gorselAdres.set(m.id, URL.createObjectURL(blob)); sohbetCiz() }
+  }).catch(() => gorselYukleniyor.delete(m.id))
+  return null
+}
+
+function fotoKutusu(m) {
+  const kap = document.createElement('div'); kap.className = 'foto-kap'
+  kap.style.aspectRatio = `${m.foto.w} / ${m.foto.h}`
+  if (m.foto.h > m.foto.w * 1.15) kap.classList.add('dik')
+  const url = gorselUrl(m)
+  if (url) {
+    const img = document.createElement('img'); img.src = url; img.alt = 'Fotoğraf'
+    img.onclick = () => fotoBuyut(m)
+    kap.append(img)
+  } else {
+    kap.classList.add('bekliyor')
+    const y = document.createElement('div'); y.className = 'foto-durum'
+    y.textContent = m.foto.hazir ? '' : `Fotoğraf geliyor… ${m.foto.gelen || 0}/${m.foto.parcalar.length}`
+    kap.append(y)
+  }
+  if (m.benden && m.durum !== 'iletildi' && typeof m.ilerleme === 'number') {
+    const ust = document.createElement('div'); ust.className = 'foto-ilerleme'
+    ust.textContent = m.durum === 'bekliyor' ? 'İnternet bekleniyor' : m.durum === 'hata' ? 'Gönderilemedi' : `Gönderiliyor %${Math.round(m.ilerleme * 100)}`
+    kap.append(ust)
+  }
+  return kap
+}
+
+let gorusMesaj = null
+function fotoBuyut(m) {
+  const url = gorselAdres.get(m.id); if (!url) return
+  gorusMesaj = m
+  $('g-resim').src = url
+  $('gorus').classList.add('acik')
+}
+async function fotoKaydet() {
+  if (!gorusMesaj) return
+  const blob = await db.get('gorseller', gorusMesaj.id); if (!blob) return
+  const ad = `yagimesaj-${new Date(gorusMesaj.t * 1000).toISOString().slice(0, 19).replace(/[-:T]/g, '')}.jpg`
+  const dosya = new File([blob], ad, { type: blob.type || 'image/jpeg' })
+  if (navigator.canShare?.({ files: [dosya] })) {
+    try { await navigator.share({ files: [dosya] }) } catch {}
+    return
+  }
+  const a = document.createElement('a'); a.href = gorselAdres.get(gorusMesaj.id); a.download = ad
+  document.body.append(a); a.click(); a.remove()
 }
 
 function metinGonder() {
@@ -972,6 +1269,17 @@ function olaylariBagla() {
 
   // sohbet
   $('s-geri').onclick = () => { ekranAc('liste'); listeCiz() }
+  $('s-foto').onclick = () => $('s-dosya').click()
+  $('s-dosya').onchange = async () => {
+    const dosyalar = [...$('s-dosya').files].slice(0, 10)
+    $('s-dosya').value = ''
+    const kime = D.aktif
+    if (!kime) return
+    for (const d of dosyalar) await fotoGonder(kime, d).catch((h) => { console.error(h); tost('Fotoğraf gönderilemedi') })
+  }
+  $('g-kapat').onclick = () => { $('gorus').classList.remove('acik'); gorusMesaj = null }
+  $('gorus').onclick = (e) => { if (e.target.id === 'gorus' || e.target.id === 'g-resim') $('g-kapat').click() }
+  $('g-kaydet').onclick = (e) => { e.stopPropagation(); fotoKaydet() }
   const alan = $('s-metin')
   alan.addEventListener('input', () => { boyutla(); $('s-gonder').disabled = !alan.value.trim() })
   alan.addEventListener('keydown', (e) => {
@@ -1058,6 +1366,7 @@ function basla() {
   bekleyenleriGonder()
   ipucuGoster()
   linktenEkle()
+  setTimeout(() => eskiParcalariSil().catch(() => {}), 5000)
   if (bildirimDestekli() && Notification.permission === 'granted') aboneligiHazirla(false).catch((h) => console.warn('abonelik', h))
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {})
 }
@@ -1088,4 +1397,4 @@ async function ana() {
 ana()
 
 // test ve hata ayıklama için (konsoldan durum görmek)
-window.__yagimesaj = { D, db, kodCoz, npub, paylasimLinki, bagliSayisi, SURUM, aboneligiHazirla, biletleriPaylas }
+window.__yagimesaj = { D, db, kodCoz, npub, paylasimLinki, bagliSayisi, SURUM, aboneligiHazirla, biletleriPaylas, fotoBirlestir, eskiParcalariSil }

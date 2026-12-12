@@ -1,6 +1,6 @@
 // YagiMesaj arka plan çalışanı: uygulama internetsiz de açılsın.
 // Önce ağdan dener (güncel sürüm gelsin), olmazsa kayıtlı kopyayı verir.
-const ONBELLEK = 'yagimesaj-0.1.0'
+const ONBELLEK = 'yagimesaj-0.1.1'
 const DOSYALAR = [
   './', 'index.html', 'app.js', 'manifest.webmanifest',
   'lib/nostr.js', 'lib/qrcode.min.js', 'lib/jsqr.min.js',

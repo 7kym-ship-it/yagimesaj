@@ -6,7 +6,7 @@ import {
   SimplePool, nip19, nip59, bytesToHex, hexToBytes,
 } from './lib/nostr.js'
 
-const SURUM = '0.1.0'
+const SURUM = '0.1.1'
 // Türkiye'den ölçüldü (Aralık 2026): hepsi şifreli zarfı kabul edip geri veriyor.
 // Elenenler: relay.damus.io (bağlanamadı), relay.nostr.net (okumada standart dışı
 // kimlik isteği), relay.0xchat.com, nostr.oxtr.dev, relay.nostr.band (erişilemedi).
@@ -630,15 +630,105 @@ async function kopyala(metin, mesaj) {
   catch { tost('Kopyalanamadı, uzun basıp elle kopyala') }
 }
 
+// ───────────────────────── iPhone kurulum rehberi ─────────────────────────
+// iPhone'da Safari sekmesi ile ana ekrandaki uygulama AYRI depolama kullanır.
+// Bu yüzden rehber kayıttan önce çıkar; kayıtlı biri için anahtarı taşıma yolu gösterir.
+function iosBilgi() {
+  const ua = navigator.userAgent
+  const ipad = /ipad/i.test(ua) || (/macintosh/i.test(ua) && navigator.maxTouchPoints > 1)
+  const ios = /iphone|ipod/i.test(ua) || ipad
+  if (!ios) return null
+  const kurulu = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true
+  const baskaTarayici = /CriOS|FxiOS|EdgiOS|OPiOS|YaBrowser|DuckDuckGo/i.test(ua)
+  const uygulamaIci = /FBAN|FBAV|Instagram|Line\/|Twitter|GSA\/|Snapchat|TikTok|musical_ly|Bytedance|Telegram/i.test(ua) || !/Safari\//.test(ua)
+  const surum = parseInt((ua.match(/Version\/(\d+)/) || [])[1] || '0', 10)
+  return { ipad, kurulu, safari: !baskaTarayici && !uygulamaIci, uygulamaIci, yeni: surum >= 26 || surum === 0 }
+}
+
+const GLIF = {
+  nokta: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="10"/><circle cx="7.5" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="16.5" cy="12" r="1.3" fill="currentColor" stroke="none"/></svg>',
+  paylas: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 9.5H7a2 2 0 0 0-2 2V19a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7.5a2 2 0 0 0-2-2h-1.5"/><path d="M12 15V3M8 6.5L12 3l4 3.5"/></svg>',
+  ekle: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3.5" y="3.5" width="17" height="17" rx="4.5"/><path d="M12 8v8M8 12h8"/></svg>',
+  tamam: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+  pusula: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></svg>',
+  kopya: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>',
+}
+
+function kurAdimlariCiz(bilgi) {
+  const ol = $('kur-adimlar'); ol.textContent = ''
+  const adim = (glif, html) => {
+    const li = document.createElement('li')
+    li.innerHTML = `<span class="no">${ol.children.length + 1}</span><span class="gl">${GLIF[glif]}</span><span>${html}</span>`
+    ol.appendChild(li)
+  }
+  const ok = $('kur-ok'); ok.classList.remove('acik')
+  if (!bilgi.safari) {
+    $('kur-aciklama').textContent = bilgi.uygulamaIci
+      ? 'Linki bir uygulamanın içinden açtın. Ana ekrana ekleme sadece Safari\'de çalışır.'
+      : 'Ana ekrana ekleme en sorunsuz Safari\'de çalışır.'
+    adim('kopya', '<b>Linki kopyala</b> (aşağıdaki düğme)')
+    adim('pusula', '<b>Safari</b>\'yi aç, adres çubuğuna yapıştır ve git')
+    adim('ekle', 'Orada bu ekran tekrar çıkacak, adımları izle')
+    return 'link'
+  }
+  $('kur-aciklama').textContent = 'Ana ekrandan açınca YagiMesaj normal bir uygulama gibi tam ekran çalışır ve mesajların silinmez. Bir kere yapman yeterli.'
+  if (bilgi.yeni) {
+    adim('nokta', 'Adres çubuğunun yanındaki <b>•••</b> düğmesine dokun')
+    adim('paylas', '<b>Paylaş</b>\'a dokun')
+    adim('ekle', 'Listeyi biraz aşağı kaydır, <b>Ana Ekrana Ekle</b>\'ye dokun')
+    adim('tamam', '<b>Web uygulaması olarak aç</b> açık kalsın, <b>Ekle</b>\'ye dokun')
+  } else {
+    adim('paylas', bilgi.ipad ? 'Üstteki <b>Paylaş</b> düğmesine dokun' : 'Alttaki <b>Paylaş</b> düğmesine dokun (oklu kare)')
+    adim('ekle', 'Listeyi biraz aşağı kaydır, <b>Ana Ekrana Ekle</b>\'ye dokun')
+    adim('tamam', 'Sağ üstteki <b>Ekle</b>\'ye dokun')
+  }
+  adim('pusula', 'Safari\'yi kapat, ana ekrandaki <b>YagiMesaj</b> ikonundan aç')
+  if (!bilgi.ipad) {
+    // iPhone'da düğme altta: yenide sağ alt köşe, eskide alt orta
+    ok.style.left = bilgi.yeni ? 'auto' : 'calc(50% - 22px)'
+    ok.style.right = bilgi.yeni ? '14px' : 'auto'
+    ok.classList.add('acik')
+  }
+  return 'safari'
+}
+
+function kurAc() {
+  const bilgi = iosBilgi(); if (!bilgi) return
+  const tur = kurAdimlariCiz(bilgi)
+  const not = $('kur-not'); not.textContent = ''; not.hidden = true
+  const notEkle = (html, dugme, is) => {
+    const d = document.createElement('div'); d.innerHTML = html; not.appendChild(d)
+    if (dugme) { const b = document.createElement('button'); b.className = 'btn ikinci'; b.textContent = dugme; b.onclick = is; not.appendChild(b) }
+    not.hidden = false
+  }
+  if (tur === 'link') {
+    notEkle('', 'Linki kopyala', () => kopyala(D.davetLinki || location.href, 'Link kopyalandı, Safari\'ye yapıştır'))
+  } else if (D.pk) {
+    notEkle('<b>Zaten burada kayıtlısın.</b> iPhone, ana ekrandaki uygulamayı Safari\'den ayrı tutar, o yüzden uygulama boş açılacak. Önce kurtarma anahtarını kopyala; uygulamada <b>Kurtarma anahtarım var</b>\'a yapıştır, her şey geri gelir.',
+      'Kurtarma anahtarımı kopyala', () => kopyala(nip19.nsecEncode(D.sk), 'Kopyalandı. Kimseyle paylaşma!'))
+  } else if (D.davetLinki) {
+    notEkle('<b>Davet linkiyle geldin.</b> Ana ekrandaki uygulama bu daveti göremez. Şimdi kopyala; uygulamada kayıt olunca <b>arkadaş ekle → Yapıştır</b> de.',
+      'Davet kodunu kopyala', () => kopyala(D.davetLinki, 'Davet kopyalandı'))
+  }
+  ekranAc('kur')
+}
+
+function kurGerekli() {
+  const b = iosBilgi()
+  return !!b && !b.kurulu && localStorage.getItem('kurGec') !== '1'
+}
+
 function ipucuGoster() {
-  const ios = /iphone|ipad|ipod/i.test(navigator.userAgent)
+  const ios = iosBilgi()
   const kurulu = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone
   const kapatildi = localStorage.getItem('ipucuKapandi') === '1'
   const kutu = $('ipucu'), m = $('ipucu-metin')
   if (kurulu || kapatildi) return
   if (ios) {
-    m.innerHTML = '<b>Ana ekrana ekle:</b> alttaki Paylaş düğmesine dokun, sonra <b>Ana Ekrana Ekle</b>. Eklemezsen Safari bir süre sonra mesajlarını silebilir.'
+    if (ios.kurulu) return
+    m.innerHTML = '<b>Ana ekrana eklemedin.</b> Eklemezsen Safari bir süre sonra mesajlarını silebilir. <b>Nasıl eklenir →</b>'
     kutu.classList.add('acik')
+    kutu.onclick = (e) => { if (e.target.id !== 'ipucu-kapat') kurAc() }
   } else if (D.kurulumOlayi) {
     m.innerHTML = '<b>Uygulama olarak yükle</b> — ana ekranında ikonuyla dursun.'
     kutu.classList.add('acik')
@@ -679,7 +769,12 @@ function olaylariBagla() {
   // liste
   $('l-ekle').onclick = () => ekleAc('kodum')
   $('l-ayarlar').onclick = ayarlarAc
-  $('ipucu-kapat').onclick = (e) => { e.stopPropagation(); $('ipucu').classList.remove('acik'); localStorage.setItem('ipucuKapandi', '1') }
+  $('kur-gec').onclick = () => {
+    localStorage.setItem('kurGec', '1')
+    $('kur-ok').classList.remove('acik')
+    if (D.pk) { ekranAc('liste'); listeCiz() } else ekranAc('karsilama')
+  }
+  $('ipucu-kapat').onclick =(e) => { e.stopPropagation(); $('ipucu').classList.remove('acik'); localStorage.setItem('ipucuKapandi', '1') }
 
   // sohbet
   $('s-geri').onclick = () => { ekranAc('liste'); listeCiz() }
@@ -782,8 +877,10 @@ async function ana() {
     document.body.innerHTML = '<div class="bos" style="height:100vh"><b>Depolama açılamadı</b>Gizli sekmede olabilirsin. Normal bir sekmede aç.</div>'
     return
   }
+  if (location.hash.includes('ekle=')) D.davetLinki = location.href
   if (await kimlikYukle()) basla()
   else ekranAc('karsilama')
+  if (kurGerekli()) kurAc()
 }
 
 ana()

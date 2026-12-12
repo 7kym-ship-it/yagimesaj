@@ -1,0 +1,792 @@
+// YagiMesaj — sunucusuz, uçtan uca şifreli mesajlaşma
+// Mesajlar NIP-17 "hediye paketi" zarflarıyla (NIP-44 şifreleme) herkese açık
+// Nostr rölelerine bırakılır. Röle zarfın içini de, gerçek göndereni de göremez.
+import {
+  generateSecretKey, getPublicKey, finalizeEvent, getEventHash,
+  SimplePool, nip19, nip59, bytesToHex, hexToBytes,
+} from './lib/nostr.js'
+
+const SURUM = '0.1.0'
+// Türkiye'den ölçüldü (Aralık 2026): hepsi şifreli zarfı kabul edip geri veriyor.
+// Elenenler: relay.damus.io (bağlanamadı), relay.nostr.net (okumada standart dışı
+// kimlik isteği), relay.0xchat.com, nostr.oxtr.dev, relay.nostr.band (erişilemedi).
+const VARSAYILAN_ROLELER = [
+  'wss://relay.primal.net',
+  'wss://relay.snort.social',
+  'wss://nostr.mom',
+  'wss://nos.lol',
+  'wss://offchain.pub',
+  'wss://nostr.bitcoiner.social',
+]
+const IKI_GUN = 2 * 24 * 3600          // zarf zamanları gizlilik için en çok 2 gün geriye kaydırılır
+const AD_SINIR = 32
+const METIN_SINIR = 4000
+
+const now = () => Math.floor(Date.now() / 1000)
+const $ = (id) => document.getElementById(id)
+
+// ───────────────────────── Veritabanı (IndexedDB) ─────────────────────────
+let _db
+function dbAc() {
+  return new Promise((ok, red) => {
+    const r = indexedDB.open('yagimesaj', 1)
+    r.onupgradeneeded = () => {
+      const d = r.result
+      d.createObjectStore('ayar')
+      d.createObjectStore('kisiler', { keyPath: 'pk' })
+      d.createObjectStore('mesajlar', { keyPath: 'id' }).createIndex('kisi_t', ['kisi', 't'])
+      d.createObjectStore('zarflar')
+    }
+    r.onsuccess = () => { _db = r.result; ok() }
+    r.onerror = () => red(r.error)
+    r.onblocked = () => red(new Error('veritabanı başka sekmede açık'))
+  })
+}
+function islem(depo, mod, fn) {
+  return new Promise((ok, red) => {
+    const tx = _db.transaction(depo, mod)
+    const istek = fn(tx.objectStore(depo))
+    tx.oncomplete = () => ok(istek ? istek.result : undefined)
+    tx.onerror = () => red(tx.error)
+    tx.onabort = () => red(tx.error)
+  })
+}
+const db = {
+  get: (depo, k) => islem(depo, 'readonly', (s) => s.get(k)),
+  put: (depo, v, k) => islem(depo, 'readwrite', (s) => (k === undefined ? s.put(v) : s.put(v, k))),
+  all: (depo) => islem(depo, 'readonly', (s) => s.getAll()),
+  sohbet: (pk) => islem('mesajlar', 'readonly', (s) =>
+    s.index('kisi_t').getAll(IDBKeyRange.bound([pk, -Infinity], [pk, Infinity]))),
+}
+
+// ───────────────────────── Durum ─────────────────────────
+const D = {
+  sk: null, pk: null, ad: '',
+  roleler: [], sonEsitleme: 0,
+  kisiler: new Map(), aktif: null,
+  havuz: null, abonelik: null,
+  gorulen: new Set(),
+  kurulumOlayi: null,
+}
+
+function roleListesi() {
+  // Test için: sadece bu bilgisayarda çalışırken ?roleler=ws://... ile değiştirilebilir
+  const yerel = ['localhost', '127.0.0.1'].includes(location.hostname)
+  const p = new URLSearchParams(location.search).get('roleler')
+  if (yerel && p) return p.split(',').map((s) => s.trim()).filter(Boolean)
+  return VARSAYILAN_ROLELER
+}
+
+// Kütüphane adresleri "ws://x:1/" biçimine çevirir; karşılaştırmada sondaki / önemsiz.
+const adresAyni = (a, b) => a.replace(/\/+$/, '') === b.replace(/\/+$/, '')
+function baglantiDurumu() {
+  const sonuc = new Map(D.roleler.map((u) => [u, false]))
+  try {
+    for (const [url, acik] of D.havuz.listConnectionStatus())
+      for (const u of D.roleler) if (adresAyni(url, u) && acik) sonuc.set(u, true)
+  } catch {}
+  return sonuc
+}
+
+function adTemizle(s) {
+  if (typeof s !== 'string') return ''
+  return s.replace(/[\u0000-\u001f\u007f​-‏‪-‮]/g, '').trim().slice(0, AD_SINIR)
+}
+
+// ───────────────────────── Kimlik ─────────────────────────
+async function kimlikYukle() {
+  const h = await db.get('ayar', 'sk')
+  if (!h) return false
+  D.sk = hexToBytes(h)
+  D.pk = getPublicKey(D.sk)
+  D.ad = (await db.get('ayar', 'ad')) || ''
+  D.sonEsitleme = (await db.get('ayar', 'sonEsitleme')) || 0
+  for (const k of await db.all('kisiler')) D.kisiler.set(k.pk, k)
+  return true
+}
+
+async function kimlikOlustur(ad, varolanSk) {
+  D.sk = varolanSk || generateSecretKey()
+  D.pk = getPublicKey(D.sk)
+  D.ad = ad
+  // Yeni kimlikte geçmiş yok; geri yüklemede her şeyi baştan çek.
+  D.sonEsitleme = varolanSk ? 0 : now()
+  await db.put('ayar', bytesToHex(D.sk), 'sk')
+  await db.put('ayar', ad, 'ad')
+  await db.put('ayar', D.sonEsitleme, 'sonEsitleme')
+}
+
+const npub = () => nip19.npubEncode(D.pk)
+
+function paylasimLinki() {
+  const yol = location.pathname.replace(/index\.html$/, '')
+  return `${location.origin}${yol}#ekle=${npub()}&ad=${encodeURIComponent(D.ad)}`
+}
+
+// ───────────────────────── Röle bağlantısı ─────────────────────────
+function baglan() {
+  D.roleler = roleListesi()
+  D.havuz = new SimplePool({ enablePing: true, enableReconnect: true })
+  // Bazı röleler "önce kim olduğunu kanıtla" der (NIP-42); anahtarımızla imzalarız.
+  // Hem röle kendiliğinden sorduğunda hem de isteğimiz "önce kimlik" diye
+  // geri çevrildiğinde (abonelik/gönderim) aynı imzacı kullanılır.
+  D.havuz.automaticallyAuth = () => imzala
+  D.havuz.onRelayConnectionSuccess = () => baglantiGoster()
+  D.havuz.onRelayConnectionFailure = () => baglantiGoster()
+  aboneOl()
+  setInterval(baglantiGoster, 3000)
+}
+
+const imzala = async (sablon) => finalizeEvent(sablon, D.sk)
+
+function aboneOl() {
+  if (!D.havuz) return
+  try { D.abonelik?.close() } catch {}
+  const since = Math.max(0, D.sonEsitleme - IKI_GUN - 3600)
+  let ilkEose = true
+  D.abonelik = D.havuz.subscribeMany(
+    D.roleler,
+    { kinds: [1059], '#p': [D.pk], since },
+    {
+      onauth: imzala,
+      onevent: (e) => { zarfGeldi(e).catch((h) => console.warn('zarf', h)) },
+      oneose: () => {
+        if (!ilkEose) return
+        ilkEose = false
+        D.sonEsitleme = now()
+        db.put('ayar', D.sonEsitleme, 'sonEsitleme')
+      },
+    },
+  )
+}
+
+function bagliSayisi() {
+  if (!D.havuz) return 0
+  return [...baglantiDurumu().values()].filter(Boolean).length
+}
+
+function baglantiGoster() {
+  const n = bagliSayisi(), top = D.roleler.length
+  const el = $('s-durum')
+  if (el) {
+    const nokta = n === 0 ? 'hata' : n < Math.ceil(top / 2) ? 'uyari' : 'iyi'
+    el.innerHTML = ''
+    const s = document.createElement('span'); s.className = 'durum-nokta ' + nokta
+    el.append(s, document.createTextNode(
+      !navigator.onLine ? 'İnternet yok · mesajlar bekletilecek'
+        : n === 0 ? 'Bağlanıyor…' : `Şifreli · ${n}/${top} bağlantı`))
+  }
+  if ($('ayarlar').classList.contains('acik')) rolelerCiz()
+}
+
+// ───────────────────────── Mesaj gönderme ─────────────────────────
+function zarfla(metin, karsi) {
+  // Tek bir "söylenti" (imzasız iç mesaj) hazırlanır; aynı söylenti hem arkadaşa
+  // hem kendimize ayrı zarflarda gider. Böylece kurtarma anahtarıyla geri
+  // yüklendiğinde kendi gönderdiğimiz mesajların kime gittiği de bilinir.
+  // 'ms': aynı saniyedeki mesajların sırası için (şifreli kısımda, sadece alıcı görür)
+  const ms = Date.now()
+  const rumor = nip59.createRumor({
+    kind: 14, content: metin, created_at: Math.floor(ms / 1000),
+    tags: [['p', karsi], ['ad', D.ad], ['ms', String(ms)]],
+  }, D.sk)
+  const ona = nip59.createWrap(nip59.createSeal(rumor, D.sk, karsi), karsi)
+  const bana = nip59.createWrap(nip59.createSeal(rumor, D.sk, D.pk), D.pk)
+  return { rumor, ona, bana }
+}
+
+async function gonder(karsi, metin) {
+  const { rumor, ona, bana } = zarfla(metin, karsi)
+  D.gorulen.add(bana.id)
+  await db.put('zarflar', 1, bana.id)
+  const m = { id: rumor.id, kisi: karsi, benden: true, metin, t: rumor.created_at,
+    ms: msOku(rumor, rumor.created_at), durum: 'gonderiliyor', zarflar: [ona, bana] }
+  await db.put('mesajlar', m)
+  const k = D.kisiler.get(karsi)
+  if (k) { k.son_t = m.t; k.son_metin = 'Sen: ' + metin; await db.put('kisiler', k) }
+  sohbetCiz()
+  listeCiz()
+  await yayinla(m)
+}
+
+function zamanAsimi(soz, ms) {
+  return Promise.race([soz, new Promise((_, red) => setTimeout(() => red(new Error('zaman aşımı')), ms))])
+}
+
+const yayinlaniyor = new Set()
+async function yayinla(m) {
+  if (!m.zarflar || yayinlaniyor.has(m.id)) return
+  if (!navigator.onLine) {
+    if (m.durum !== 'bekliyor') { m.durum = 'bekliyor'; await db.put('mesajlar', m); sohbetCiz() }
+    return
+  }
+  yayinlaniyor.add(m.id)
+  try {
+    if (m.durum !== 'gonderiliyor') { m.durum = 'gonderiliyor'; sohbetCiz() }
+    const [ona, bana] = m.zarflar
+    const onaSonuc = Promise.allSettled(D.havuz.publish(D.roleler, ona, { onauth: imzala }).map((p) => zamanAsimi(p, 15000)))
+    Promise.allSettled(D.havuz.publish(D.roleler, bana, { onauth: imzala })).catch(() => {})
+    const kac = (await onaSonuc).filter((s) => s.status === 'fulfilled').length
+    m.durum = kac > 0 ? 'iletildi' : (navigator.onLine ? 'hata' : 'bekliyor')
+    if (m.durum === 'iletildi') delete m.zarflar
+    await db.put('mesajlar', m)
+  } finally {
+    yayinlaniyor.delete(m.id)
+  }
+  sohbetCiz()
+}
+
+async function bekleyenleriGonder() {
+  for (const m of await db.all('mesajlar')) {
+    if (m.benden && m.zarflar && m.durum !== 'iletildi') yayinla(m)
+  }
+}
+
+// ───────────────────────── Mesaj alma ─────────────────────────
+function msOku(r, t) {
+  const v = Number((r.tags.find((x) => x[0] === 'ms') || [])[1])
+  // saniyeyle tutarlı değilse (başka uygulama ya da bozuk) saniyeyi kullan
+  return Number.isFinite(v) && Math.abs(v - t * 1000) < 2000 ? v : t * 1000
+}
+const sira = (a, b) => (a.ms ?? a.t * 1000) - (b.ms ?? b.t * 1000) || (a.id < b.id ? -1 : 1)
+
+async function zarfGeldi(w) {
+  if (D.gorulen.has(w.id)) return
+  D.gorulen.add(w.id)
+  if (await db.get('zarflar', w.id)) return
+  await db.put('zarflar', 1, w.id)
+
+  let r
+  try { r = nip59.unwrapEvent(w, D.sk) } catch { return }   // mühür ve gönderen burada doğrulanır
+  if (r.kind !== 14 || typeof r.content !== 'string') return
+  if (getEventHash(r) !== r.id) return                       // sahte mesaj numarası
+  if (r.content.length > METIN_SINIR * 2) return
+
+  const benden = r.pubkey === D.pk
+  const pEtiketi = (r.tags.find((t) => t[0] === 'p') || [])[1]
+  const karsi = benden ? pEtiketi : r.pubkey
+  if (!karsi || !/^[0-9a-f]{64}$/.test(karsi) || karsi === D.pk) return
+
+  let t = r.created_at
+  const simdi = now()
+  if (!Number.isFinite(t) || t > simdi + 600) t = simdi
+
+  const varolan = await db.get('mesajlar', r.id)
+  if (varolan) {
+    if (benden && varolan.durum !== 'iletildi') {
+      varolan.durum = 'iletildi'; delete varolan.zarflar
+      await db.put('mesajlar', varolan); sohbetCiz()
+    }
+    return
+  }
+  const m = { id: r.id, kisi: karsi, benden, metin: r.content, t, ms: msOku(r, t),
+    durum: benden ? 'iletildi' : 'alindi' }
+  await db.put('mesajlar', m)
+
+  const gelenAd = benden ? '' : adTemizle((r.tags.find((x) => x[0] === 'ad') || [])[1])
+  let k = D.kisiler.get(karsi)
+  if (!k) {
+    k = { pk: karsi, ad: gelenAd || 'Yeni kişi', adElle: false, eklendi: simdi, son_t: 0, son_metin: '', okunmamis: 0 }
+    D.kisiler.set(karsi, k)
+  } else if (gelenAd && !k.adElle) {
+    k.ad = gelenAd
+  }
+  if (t >= (k.son_t || 0)) { k.son_t = t; k.son_metin = (benden ? 'Sen: ' : '') + m.metin }
+  if (!benden && !(D.aktif === karsi && !document.hidden)) k.okunmamis = (k.okunmamis || 0) + 1
+  await db.put('kisiler', k)
+  if (D.aktif === karsi) sohbetCiz()
+  listeCiz()
+}
+
+// ───────────────────────── Kişiler ─────────────────────────
+function kodCoz(metin) {
+  const bul = String(metin).match(/npub1[02-9ac-hj-np-z]{58}/i)
+  if (!bul) return null
+  let pk
+  try {
+    const d = nip19.decode(bul[0].toLowerCase())
+    if (d.type !== 'npub') return null
+    pk = d.data
+  } catch { return null }
+  let ad = ''
+  const a = String(metin).match(/[#&?]ad=([^&\s#]+)/)
+  if (a) { try { ad = adTemizle(decodeURIComponent(a[1])) } catch {} }
+  return { pk, ad }
+}
+
+async function kisiEkle({ pk, ad }, elleAd = '') {
+  if (pk === D.pk) { tost('Bu senin kendi kodun 🙂'); return false }
+  let k = D.kisiler.get(pk)
+  if (k) {
+    if (elleAd) { k.ad = elleAd; k.adElle = true; await db.put('kisiler', k) }
+    tost(`${k.ad} zaten listende`)
+  } else {
+    k = { pk, ad: elleAd || ad || 'Yeni kişi', adElle: !!elleAd, eklendi: now(),
+      son_t: now(), son_metin: '', okunmamis: 0 }
+    D.kisiler.set(pk, k)
+    await db.put('kisiler', k)
+    tost(`${k.ad} eklendi`)
+  }
+  listeCiz()
+  sohbetAc(pk)
+  return true
+}
+
+function renk(pk) {
+  const h = parseInt(pk.slice(0, 6), 16) % 360
+  return `hsl(${h} 55% 46%)`
+}
+function avatarYap(el, k) {
+  el.style.background = renk(k.pk)
+  el.textContent = (k.ad || '?').trim().charAt(0).toLocaleUpperCase('tr-TR') || '?'
+}
+
+// ───────────────────────── Zaman biçimleri ─────────────────────────
+const saatFmt = new Intl.DateTimeFormat('tr-TR', { hour: '2-digit', minute: '2-digit' })
+const gunAyFmt = new Intl.DateTimeFormat('tr-TR', { day: 'numeric', month: 'long' })
+const gunAyYilFmt = new Intl.DateTimeFormat('tr-TR', { day: 'numeric', month: 'long', year: 'numeric' })
+const haftaGunFmt = new Intl.DateTimeFormat('tr-TR', { weekday: 'long' })
+const kisaTarihFmt = new Intl.DateTimeFormat('tr-TR', { day: '2-digit', month: '2-digit', year: '2-digit' })
+const gunBasi = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+function gunFarki(t) { return Math.round((gunBasi(new Date()) - gunBasi(new Date(t * 1000))) / 86400000) }
+function gunEtiketi(t) {
+  const f = gunFarki(t), d = new Date(t * 1000)
+  if (f === 0) return 'Bugün'
+  if (f === 1) return 'Dün'
+  return d.getFullYear() === new Date().getFullYear() ? gunAyFmt.format(d) : gunAyYilFmt.format(d)
+}
+function listeZamani(t) {
+  if (!t) return ''
+  const f = gunFarki(t), d = new Date(t * 1000)
+  if (f === 0) return saatFmt.format(d)
+  if (f === 1) return 'Dün'
+  if (f < 7) return haftaGunFmt.format(d)
+  return kisaTarihFmt.format(d)
+}
+
+// ───────────────────────── Ekranlar ─────────────────────────
+let kameraAkisi = null
+function ekranAc(ad) {
+  for (const e of document.querySelectorAll('.ekran')) e.classList.toggle('acik', e.id === ad)
+  if (ad !== 'ekle') kameraKapat()
+  if (ad !== 'sohbet') D.aktif = null
+}
+
+const SVG = {
+  saat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l2.5 2"/></svg>',
+  tik: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+  uyari: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5v.01"/></svg>',
+  bos: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg>',
+}
+
+function listeCiz() {
+  const kutu = $('kisiler')
+  if (!kutu) return
+  const liste = [...D.kisiler.values()].sort((a, b) => (b.son_t || 0) - (a.son_t || 0))
+  kutu.textContent = ''
+  if (!liste.length) {
+    const b = document.createElement('div'); b.className = 'bos'
+    b.innerHTML = SVG.bos
+    const baslik = document.createElement('b'); baslik.textContent = 'Henüz kimse yok'
+    const a = document.createElement('div'); a.textContent = 'Arkadaşını eklemek için QR kodunu okut ya da kendi kodunu ona gönder.'
+    const btn = document.createElement('button'); btn.className = 'btn'; btn.textContent = 'Arkadaş ekle'
+    btn.onclick = () => ekleAc('kodum')
+    b.append(baslik, a, btn)
+    kutu.append(b)
+    return
+  }
+  for (const k of liste) {
+    const satir = document.createElement('button'); satir.className = 'kisi'
+    satir.dataset.pk = k.pk
+    const av = document.createElement('div'); av.className = 'avatar'; avatarYap(av, k)
+    const orta = document.createElement('div'); orta.className = 'orta'
+    const s1 = document.createElement('div'); s1.className = 'satir'
+    const ad = document.createElement('span'); ad.className = 'ad'; ad.textContent = k.ad
+    const z = document.createElement('span'); z.className = 'zaman'; z.textContent = listeZamani(k.son_t)
+    s1.append(ad, z)
+    const s2 = document.createElement('div'); s2.className = 'satir'
+    const on = document.createElement('span'); on.className = 'onizle'
+    on.textContent = k.son_metin || 'Merhaba de 👋'
+    s2.append(on)
+    if (k.okunmamis > 0) {
+      const r = document.createElement('span'); r.className = 'rozet'
+      r.textContent = k.okunmamis > 99 ? '99+' : String(k.okunmamis)
+      s2.append(r)
+    }
+    orta.append(s1, s2)
+    satir.append(av, orta)
+    satir.onclick = () => sohbetAc(k.pk)
+    kutu.append(satir)
+  }
+}
+
+async function sohbetAc(pk) {
+  const k = D.kisiler.get(pk)
+  if (!k) return
+  ekranAc('sohbet')
+  D.aktif = pk
+  $('s-ad').textContent = k.ad
+  avatarYap($('s-avatar'), k)
+  if (k.okunmamis) { k.okunmamis = 0; await db.put('kisiler', k); listeCiz() }
+  baglantiGoster()
+  await sohbetCiz(true)
+}
+
+let cizimSirada = false, sonaKaydir = false
+function sohbetCiz(zorlaAsagi = false) {
+  if (zorlaAsagi) sonaKaydir = true
+  if (cizimSirada) return Promise.resolve()
+  cizimSirada = true
+  return new Promise((bitti) => requestAnimationFrame(async () => {
+    cizimSirada = false
+    const pk = D.aktif
+    if (!pk) return bitti()
+    const kutu = $('mesajlar')
+    const dipte = kutu.scrollHeight - kutu.scrollTop - kutu.clientHeight < 80
+    const mesajlar = (await db.sohbet(pk)).sort(sira)
+    if (D.aktif !== pk) return bitti()
+    kutu.textContent = ''
+    let sonGun = null
+    for (const m of mesajlar) {
+      const g = gunEtiketi(m.t)
+      if (g !== sonGun) {
+        sonGun = g
+        const ayrac = document.createElement('div'); ayrac.className = 'gun'
+        const s = document.createElement('span'); s.textContent = g
+        ayrac.append(s); kutu.append(ayrac)
+      }
+      const satir = document.createElement('div')
+      satir.className = 'balon-satir ' + (m.benden ? 'ben' : 'onu')
+      satir.dataset.id = m.id
+      const b = document.createElement('div'); b.className = 'balon'
+      const yazi = document.createElement('span'); yazi.textContent = m.metin
+      const alt = document.createElement('div'); alt.className = 'alt'
+      const saat = document.createElement('span'); saat.textContent = saatFmt.format(new Date(m.t * 1000))
+      alt.append(saat)
+      if (m.benden) {
+        const ik = document.createElement('span')
+        ik.innerHTML = m.durum === 'iletildi' ? SVG.tik : m.durum === 'hata' ? SVG.uyari : SVG.saat
+        ik.title = { iletildi: 'İletildi', hata: 'Gönderilemedi', bekliyor: 'İnternet bekleniyor', gonderiliyor: 'Gönderiliyor' }[m.durum] || ''
+        alt.append(ik)
+        if (m.durum === 'hata') b.classList.add('hatali')
+      }
+      b.append(yazi, alt)
+      satir.append(b)
+      kutu.append(satir)
+      if (m.benden && m.durum === 'hata') {
+        const y = document.createElement('button'); y.className = 'yeniden'
+        y.textContent = 'Gönderilemedi · tekrar dene'
+        y.onclick = async () => { const g = await db.get('mesajlar', m.id); if (g) yayinla(g) }
+        kutu.append(y)
+      }
+    }
+    if (!mesajlar.length) {
+      const b = document.createElement('div'); b.className = 'bos'
+      const k = D.kisiler.get(pk)
+      b.innerHTML = SVG.bos
+      const bb = document.createElement('b'); bb.textContent = 'Uçtan uca şifreli'
+      const a = document.createElement('div')
+      a.textContent = `${k ? k.ad : 'Arkadaşın'} ile yazdıklarınızı sizden başka kimse okuyamaz.`
+      b.append(bb, a); kutu.append(b)
+    }
+    if (dipte || sonaKaydir) kutu.scrollTop = kutu.scrollHeight
+    sonaKaydir = false
+    bitti()
+  }))
+}
+
+function metinGonder() {
+  const alan = $('s-metin')
+  const metin = alan.value.replace(/\s+$/, '').replace(/^\s+\n/, '')
+  if (!metin.trim() || !D.aktif) return
+  if (metin.length > METIN_SINIR) { tost(`Mesaj en fazla ${METIN_SINIR} karakter olabilir`); return }
+  alan.value = ''
+  boyutla()
+  $('s-gonder').disabled = true
+  sonaKaydir = true
+  gonder(D.aktif, metin).catch((h) => { console.error(h); tost('Mesaj gönderilemedi') })
+}
+function boyutla() {
+  const a = $('s-metin')
+  a.style.height = 'auto'
+  a.style.height = Math.min(a.scrollHeight, 140) + 'px'
+}
+
+// ───────────────────────── Arkadaş ekle ─────────────────────────
+function ekleAc(bolum = 'kodum') {
+  ekranAc('ekle')
+  qrCiz(paylasimLinki())
+  $('qr-ad').textContent = D.ad
+  bolumSec(bolum)
+}
+
+function bolumSec(ad) {
+  for (const s of document.querySelectorAll('.sekme')) s.classList.toggle('secili', s.dataset.bolum === ad)
+  for (const b of document.querySelectorAll('.bolum')) b.classList.toggle('acik', b.id === 'b-' + ad)
+  if (ad === 'okut') kameraAc(); else kameraKapat()
+}
+
+function qrCiz(metin) {
+  const q = window.qrcode(0, 'M')
+  q.addData(metin)
+  q.make()
+  const n = q.getModuleCount(), kenar = 3, olcek = 8
+  const c = $('qr'), boyut = (n + kenar * 2) * olcek
+  c.width = c.height = boyut
+  const g = c.getContext('2d')
+  g.fillStyle = '#fff'; g.fillRect(0, 0, boyut, boyut)
+  g.fillStyle = '#111'
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++)
+    if (q.isDark(y, x)) g.fillRect((x + kenar) * olcek, (y + kenar) * olcek, olcek, olcek)
+}
+
+let taramaZamanlayici = null
+async function kameraAc() {
+  const bilgi = $('okut-bilgi')
+  if (!navigator.mediaDevices?.getUserMedia) { bilgi.textContent = 'Bu tarayıcı kameraya izin vermiyor. Yapıştır sekmesini kullan.'; return }
+  try {
+    kameraAkisi = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false })
+  } catch {
+    bilgi.textContent = 'Kamera izni verilmedi. Yapıştır sekmesini kullanabilirsin.'
+    return
+  }
+  if (!$('ekle').classList.contains('acik')) { kameraKapat(); return }
+  const v = $('video')
+  v.srcObject = kameraAkisi
+  try { await v.play() } catch {}
+  bilgi.textContent = 'Arkadaşının QR kodunu çerçeveye getir.'
+  const tuval = document.createElement('canvas')
+  const g = tuval.getContext('2d', { willReadFrequently: true })
+  clearInterval(taramaZamanlayici)
+  taramaZamanlayici = setInterval(() => {
+    if (!v.videoWidth) return
+    const olcek = Math.min(1, 640 / Math.max(v.videoWidth, v.videoHeight))
+    tuval.width = Math.round(v.videoWidth * olcek); tuval.height = Math.round(v.videoHeight * olcek)
+    g.drawImage(v, 0, 0, tuval.width, tuval.height)
+    const veri = g.getImageData(0, 0, tuval.width, tuval.height)
+    const sonuc = window.jsQR(veri.data, veri.width, veri.height, { inversionAttempts: 'dontInvert' })
+    if (!sonuc) return
+    const kod = kodCoz(sonuc.data)
+    if (!kod) { bilgi.textContent = 'Bu bir YagiMesaj kodu değil.'; return }
+    kameraKapat()
+    if (navigator.vibrate) navigator.vibrate(40)
+    kisiEkle(kod)
+  }, 140)
+}
+function kameraKapat() {
+  clearInterval(taramaZamanlayici); taramaZamanlayici = null
+  if (kameraAkisi) { for (const t of kameraAkisi.getTracks()) t.stop(); kameraAkisi = null }
+  const v = $('video'); if (v) v.srcObject = null
+}
+
+// ───────────────────────── Ayarlar ─────────────────────────
+function ayarlarAc() {
+  ekranAc('ayarlar')
+  $('a-ad').value = D.ad
+  $('a-anahtar').textContent = '•••••••••••••••••••••••••••••••'
+  $('a-anahtar-goster').textContent = 'Göster'
+  $('a-surum').textContent = `YagiMesaj ${SURUM}`
+  rolelerCiz()
+}
+function rolelerCiz() {
+  const kutu = $('a-roleler')
+  const durum = baglantiDurumu()
+  kutu.textContent = ''
+  for (const url of D.roleler) {
+    const s = document.createElement('div'); s.className = 'role-satir'
+    const n = document.createElement('span'); n.className = 'durum-nokta ' + (durum.get(url) ? 'iyi' : 'hata')
+    const a = document.createElement('span'); a.textContent = url.replace(/^wss?:\/\//, '')
+    const d = document.createElement('span'); d.textContent = durum.get(url) ? 'bağlı' : 'bağlı değil'
+    s.append(n, a, d); kutu.append(s)
+  }
+}
+
+// ───────────────────────── Yardımcılar ─────────────────────────
+let tostZaman
+function tost(metin) {
+  const t = $('tost')
+  t.textContent = metin
+  t.classList.add('acik')
+  clearTimeout(tostZaman)
+  tostZaman = setTimeout(() => t.classList.remove('acik'), 2600)
+}
+
+function sor(baslik, metin, evet = 'Tamam', tehlike = false) {
+  return new Promise((ok) => {
+    $('d-baslik').textContent = baslik
+    $('d-metin').textContent = metin
+    const e = $('d-evet'), h = $('d-hayir')
+    e.textContent = evet
+    e.style.background = tehlike ? 'var(--hata)' : ''
+    $('diyalog').classList.add('acik')
+    const kapat = (sonuc) => { $('diyalog').classList.remove('acik'); e.onclick = h.onclick = null; ok(sonuc) }
+    e.onclick = () => kapat(true)
+    h.onclick = () => kapat(false)
+  })
+}
+
+async function kopyala(metin, mesaj) {
+  try { await navigator.clipboard.writeText(metin); tost(mesaj) }
+  catch { tost('Kopyalanamadı, uzun basıp elle kopyala') }
+}
+
+function ipucuGoster() {
+  const ios = /iphone|ipad|ipod/i.test(navigator.userAgent)
+  const kurulu = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone
+  const kapatildi = localStorage.getItem('ipucuKapandi') === '1'
+  const kutu = $('ipucu'), m = $('ipucu-metin')
+  if (kurulu || kapatildi) return
+  if (ios) {
+    m.innerHTML = '<b>Ana ekrana ekle:</b> alttaki Paylaş düğmesine dokun, sonra <b>Ana Ekrana Ekle</b>. Eklemezsen Safari bir süre sonra mesajlarını silebilir.'
+    kutu.classList.add('acik')
+  } else if (D.kurulumOlayi) {
+    m.innerHTML = '<b>Uygulama olarak yükle</b> — ana ekranında ikonuyla dursun.'
+    kutu.classList.add('acik')
+    kutu.onclick = async (e) => {
+      if (e.target.id === 'ipucu-kapat') return
+      D.kurulumOlayi.prompt(); D.kurulumOlayi = null; kutu.classList.remove('acik')
+    }
+  }
+}
+
+// ───────────────────────── Olaylar ─────────────────────────
+function olaylariBagla() {
+  // karşılama
+  $('k-ad').addEventListener('input', () => { $('k-basla').disabled = !adTemizle($('k-ad').value) })
+  $('k-ad').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !$('k-basla').disabled) $('k-basla').click() })
+  $('k-basla').onclick = async () => {
+    const ad = adTemizle($('k-ad').value); if (!ad) return
+    $('k-basla').disabled = true
+    await kimlikOlustur(ad)
+    basla()
+  }
+  $('k-kurtar-ac').onclick = () => { $('k-adim1').style.display = 'none'; $('k-adim2').style.display = '' }
+  $('k-geri').onclick = () => { $('k-adim2').style.display = 'none'; $('k-adim1').style.display = '' }
+  $('k-geri-yukle').onclick = async () => {
+    const ham = $('k-anahtar').value.trim()
+    const ad = adTemizle($('k-ad2').value) || 'Ben'
+    let sk
+    try {
+      const d = nip19.decode(ham.match(/nsec1[02-9ac-hj-np-z]+/i)?.[0].toLowerCase() || '')
+      if (d.type !== 'nsec') throw 0
+      sk = d.data
+    } catch { tost('Bu bir kurtarma anahtarı değil (nsec1... ile başlamalı)'); return }
+    await kimlikOlustur(ad, sk)
+    tost('Geri yüklendi, mesajların geliyor…')
+    basla()
+  }
+
+  // liste
+  $('l-ekle').onclick = () => ekleAc('kodum')
+  $('l-ayarlar').onclick = ayarlarAc
+  $('ipucu-kapat').onclick = (e) => { e.stopPropagation(); $('ipucu').classList.remove('acik'); localStorage.setItem('ipucuKapandi', '1') }
+
+  // sohbet
+  $('s-geri').onclick = () => { ekranAc('liste'); listeCiz() }
+  const alan = $('s-metin')
+  alan.addEventListener('input', () => { boyutla(); $('s-gonder').disabled = !alan.value.trim() })
+  alan.addEventListener('keydown', (e) => {
+    const dokunmatik = window.matchMedia('(pointer: coarse)').matches
+    if (e.key === 'Enter' && !e.shiftKey && !dokunmatik && !e.isComposing) { e.preventDefault(); metinGonder() }
+  })
+  $('s-gonder').onclick = metinGonder
+
+  // ekle
+  $('e-geri').onclick = () => { ekranAc('liste'); listeCiz() }
+  for (const s of document.querySelectorAll('.sekme')) s.onclick = () => bolumSec(s.dataset.bolum)
+  $('kod-kopyala').onclick = () => kopyala(paylasimLinki(), 'Kodun kopyalandı, arkadaşına gönder')
+  $('kod-paylas').onclick = async () => {
+    const veri = { title: 'YagiMesaj', text: `${D.ad} seni YagiMesaj'a ekledi. Linki aç ya da kodu uygulamada yapıştır:`, url: paylasimLinki() }
+    if (navigator.share) { try { await navigator.share(veri) } catch {} }
+    else kopyala(paylasimLinki(), 'Paylaşım desteklenmiyor, kodun kopyalandı')
+  }
+  $('yapistir-ekle').onclick = async () => {
+    const kod = kodCoz($('yapistir-alan').value)
+    if (!kod) { tost('Kod bulunamadı. npub1... ile başlayan kodu yapıştır.'); return }
+    const ok = await kisiEkle(kod, adTemizle($('yapistir-ad').value))
+    if (ok) { $('yapistir-alan').value = ''; $('yapistir-ad').value = '' }
+  }
+
+  // ayarlar
+  $('a-geri').onclick = () => { ekranAc('liste'); listeCiz() }
+  $('a-ad-kaydet').onclick = async () => {
+    const ad = adTemizle($('a-ad').value)
+    if (!ad) { tost('Ad boş olamaz'); return }
+    D.ad = ad; await db.put('ayar', ad, 'ad'); tost('Adın güncellendi')
+  }
+  $('a-anahtar-goster').onclick = async () => {
+    const el = $('a-anahtar')
+    if (el.textContent.startsWith('nsec')) { el.textContent = '•••••••••••••••••••••••••••••••'; $('a-anahtar-goster').textContent = 'Göster'; return }
+    if (!await sor('Anahtarı göster', 'Etrafında ekrana bakan kimse olmadığından emin ol. Bu anahtar senin hesabının kendisi.', 'Göster')) return
+    el.textContent = nip19.nsecEncode(D.sk)
+    $('a-anahtar-goster').textContent = 'Gizle'
+    localStorage.setItem('anahtarGoruldu', '1')
+  }
+  $('a-anahtar-kopyala').onclick = async () => {
+    if (!await sor('Anahtarı kopyala', 'Kopyaladığın anahtarı güvenli bir yere yapıştır (ör. şifre yöneticisi). Kimseyle paylaşma.', 'Kopyala')) return
+    localStorage.setItem('anahtarGoruldu', '1')
+    kopyala(nip19.nsecEncode(D.sk), 'Kurtarma anahtarı kopyalandı')
+  }
+  $('a-sil').onclick = async () => {
+    if (!await sor('Her şeyi sil', 'Bu cihazdaki hesabın, arkadaşların ve mesajların silinecek.', 'Devam', true)) return
+    if (!await sor('Emin misin?', 'Kurtarma anahtarını kaydetmediysen geri dönüşü yok.', 'Sil', true)) return
+    try { D.abonelik?.close() } catch {}
+    _db.close()
+    await new Promise((ok) => { const r = indexedDB.deleteDatabase('yagimesaj'); r.onsuccess = r.onerror = r.onblocked = ok })
+    localStorage.clear()
+    location.replace(location.pathname)
+  }
+
+  // bağlantı
+  addEventListener('online', () => { baglantiGoster(); aboneOl(); bekleyenleriGonder() })
+  addEventListener('offline', baglantiGoster)
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || !D.havuz) return
+    aboneOl()
+    bekleyenleriGonder()
+    if (D.aktif) sohbetAc(D.aktif)
+  })
+  addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); D.kurulumOlayi = e; if (D.pk) ipucuGoster() })
+}
+
+// ───────────────────────── Başlangıç ─────────────────────────
+async function linktenEkle() {
+  if (!location.hash.includes('ekle=')) return
+  const kod = kodCoz(decodeURIComponent(location.hash))
+  history.replaceState(null, '', location.pathname + location.search)
+  if (!kod || kod.pk === D.pk || D.kisiler.has(kod.pk)) {
+    if (kod && D.kisiler.has(kod.pk)) sohbetAc(kod.pk)
+    return
+  }
+  if (await sor('Arkadaş ekle', `${kod.ad || 'Bu kişi'} seni YagiMesaj'a davet etti. Ekleyelim mi?`, 'Ekle')) kisiEkle(kod)
+}
+
+function basla() {
+  ekranAc('liste')
+  listeCiz()
+  baglan()
+  bekleyenleriGonder()
+  ipucuGoster()
+  linktenEkle()
+  if (navigator.storage?.persist) navigator.storage.persist().catch(() => {})
+}
+
+async function ana() {
+  olaylariBagla()
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    navigator.serviceWorker.register('sw.js').catch(() => {})
+  }
+  try {
+    await dbAc()
+  } catch (h) {
+    document.body.innerHTML = '<div class="bos" style="height:100vh"><b>Depolama açılamadı</b>Gizli sekmede olabilirsin. Normal bir sekmede aç.</div>'
+    return
+  }
+  if (await kimlikYukle()) basla()
+  else ekranAc('karsilama')
+}
+
+ana()
+
+// test ve hata ayıklama için (konsoldan durum görmek)
+window.__yagimesaj = { D, db, kodCoz, npub, paylasimLinki, bagliSayisi, SURUM }

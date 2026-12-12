@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>YagiMesaj</title>
+<meta name="description" content="Sunucusuz, uçtan uca şifreli mesajlaşma">
+<meta name="theme-color" content="#0f1117">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="YagiMesaj">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="ikon/ikon-192.png">
+<link rel="apple-touch-icon" href="ikon/apple-touch-icon.png">
+<style>
+  :root {
+    --zemin: #0f1117;
+    --yuzey: #181b24;
+    --yuzey2: #212533;
+    --cizgi: #2a2f3e;
+    --yazi: #eef0f6;
+    --soluk: #8f96ab;
+    --vurgu: #7c5cff;
+    --vurgu2: #a78bfa;
+    --benim: linear-gradient(135deg, #7c5cff, #9b6dff);
+    --benim-yazi: #ffffff;
+    --onun: #232838;
+    --iyi: #34d399;
+    --uyari: #fbbf24;
+    --hata: #f87171;
+    --golge: 0 10px 30px rgba(0,0,0,.35);
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --zemin: #f4f5fa;
+      --yuzey: #ffffff;
+      --yuzey2: #eceef6;
+      --cizgi: #dfe2ec;
+      --yazi: #141722;
+      --soluk: #646b80;
+      --onun: #ffffff;
+      --uyari: #b45309;
+      --golge: 0 10px 30px rgba(20,23,34,.12);
+    }
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--zemin);
+    color: var(--yazi);
+    font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    overscroll-behavior: none;
+  }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  input, textarea { font: inherit; color: inherit; font-size: 16px; }
+  .ekran { display: none; height: 100dvh; flex-direction: column; }
+  .ekran.acik { display: flex; }
+
+  /* üst çubuk */
+  .ust {
+    display: flex; align-items: center; gap: 10px;
+    padding: calc(env(safe-area-inset-top) + 10px) 14px 10px;
+    background: var(--zemin);
+    border-bottom: 1px solid var(--cizgi);
+    min-height: 56px;
+  }
+  .ust h1 { font-size: 20px; margin: 0; flex: 1; letter-spacing: -.2px; }
+  .ust h1 .y { color: var(--vurgu2); }
+  .ust .baslik { flex: 1; min-width: 0; }
+  .ust .baslik b { display: block; font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ust .baslik small { color: var(--soluk); font-size: 12px; }
+  .ikon-btn {
+    width: 40px; height: 40px; border-radius: 12px; border: 0;
+    background: var(--yuzey); display: grid; place-items: center; flex: none;
+  }
+  .ikon-btn svg { width: 20px; height: 20px; }
+  .durum-nokta { width: 8px; height: 8px; border-radius: 50%; background: var(--soluk); display: inline-block; margin-right: 5px; vertical-align: 1px; }
+  .durum-nokta.iyi { background: var(--iyi); }
+  .durum-nokta.uyari { background: var(--uyari); }
+  .durum-nokta.hata { background: var(--hata); }
+
+  .kaydir { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+  .alt-bosluk { height: env(safe-area-inset-bottom); flex: none; }
+
+  /* karşılama */
+  #karsilama .icerik {
+    flex: 1; display: flex; flex-direction: column; justify-content: center;
+    padding: calc(env(safe-area-inset-top) + 24px) 24px calc(env(safe-area-inset-bottom) + 24px);
+    max-width: 440px; margin: 0 auto; width: 100%;
+  }
+  .logo {
+    width: 76px; height: 76px; border-radius: 22px; margin-bottom: 22px;
+    background: var(--benim); display: grid; place-items: center; box-shadow: var(--golge);
+  }
+  .logo svg { width: 40px; height: 40px; }
+  #karsilama h2 { font-size: 30px; margin: 0 0 8px; letter-spacing: -.5px; }
+  #karsilama p { color: var(--soluk); margin: 0 0 26px; }
+  .madde { display: flex; gap: 12px; align-items: flex-start; margin-bottom: 14px; color: var(--soluk); font-size: 15px; }
+  .madde b { color: var(--yazi); display: block; font-size: 15px; }
+  .madde .m-ikon { width: 34px; height: 34px; border-radius: 10px; background: var(--yuzey); display: grid; place-items: center; flex: none; }
+  .madde .m-ikon svg { width: 18px; height: 18px; color: var(--vurgu2); }
+
+  .alan {
+    width: 100%; padding: 14px 16px; border-radius: 14px;
+    border: 1px solid var(--cizgi); background: var(--yuzey); outline: none;
+  }
+  .alan:focus { border-color: var(--vurgu); }
+  .btn {
+    width: 100%; padding: 14px 18px; border-radius: 14px; border: 0;
+    background: var(--vurgu); color: #fff; font-weight: 600; font-size: 16px;
+  }
+  .btn:disabled { opacity: .45; }
+  .btn.ikinci { background: var(--yuzey2); color: var(--yazi); }
+  .btn.tehlike { background: transparent; color: var(--hata); border: 1px solid var(--hata); }
+  .baglanti { background: none; border: 0; color: var(--vurgu2); padding: 12px 0; font-size: 15px; }
+  .yigin > * + * { margin-top: 10px; }
+
+  /* sohbet listesi */
+  .kisi {
+    display: flex; gap: 12px; align-items: center; padding: 12px 16px;
+    border: 0; background: none; width: 100%; text-align: left;
+  }
+  .kisi:active { background: var(--yuzey); }
+  .avatar {
+    width: 50px; height: 50px; border-radius: 50%; flex: none;
+    display: grid; place-items: center; font-weight: 700; font-size: 19px; color: #fff;
+  }
+  .kisi .orta { flex: 1; min-width: 0; border-bottom: 1px solid var(--cizgi); padding-bottom: 12px; margin-bottom: -12px; }
+  .kisi .satir { display: flex; align-items: baseline; gap: 8px; }
+  .kisi .ad { flex: 1; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kisi .zaman { color: var(--soluk); font-size: 12px; flex: none; }
+  .kisi .onizle { color: var(--soluk); font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+  .rozet { background: var(--vurgu); color: #fff; font-size: 12px; font-weight: 700; border-radius: 10px; min-width: 20px; height: 20px; padding: 0 6px; display: grid; place-items: center; }
+  .bos {
+    flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; padding: 40px 30px; color: var(--soluk);
+  }
+  .bos svg { width: 56px; height: 56px; color: var(--cizgi); margin-bottom: 14px; }
+  .bos b { color: var(--yazi); font-size: 18px; display: block; margin-bottom: 6px; }
+  .bos .btn { width: auto; margin-top: 18px; padding: 12px 22px; }
+  .kurulum-ipucu {
+    margin: 10px 14px 0; padding: 12px 14px; border-radius: 14px; background: var(--yuzey);
+    font-size: 14px; color: var(--soluk); display: none; gap: 10px; align-items: center;
+  }
+  .kurulum-ipucu.acik { display: flex; }
+  .kurulum-ipucu b { color: var(--yazi); }
+  .kurulum-ipucu button { margin-left: auto; background: none; border: 0; color: var(--soluk); font-size: 20px; padding: 0 4px; }
+
+  /* sohbet */
+  #mesajlar { padding: 12px 12px 6px; }
+  .gun { text-align: center; margin: 14px 0 10px; }
+  .gun span { background: var(--yuzey); color: var(--soluk); font-size: 12px; padding: 4px 10px; border-radius: 10px; }
+  .balon-satir { display: flex; margin: 2px 0; }
+  .balon-satir.ben { justify-content: flex-end; }
+  .balon {
+    max-width: 78%; padding: 8px 12px 6px; border-radius: 18px;
+    background: var(--onun); white-space: pre-wrap; word-wrap: break-word; overflow-wrap: anywhere;
+    box-shadow: 0 1px 1px rgba(0,0,0,.08);
+  }
+  .ben .balon { background: var(--benim); color: var(--benim-yazi); border-bottom-right-radius: 6px; }
+  .onu .balon { border-bottom-left-radius: 6px; }
+  .balon .alt { display: flex; justify-content: flex-end; align-items: center; gap: 4px; font-size: 11px; opacity: .7; margin-top: 2px; }
+  .balon .alt svg { width: 14px; height: 14px; }
+  .balon.hatali { outline: 1px solid var(--hata); }
+  .yeniden { color: var(--hata); font-size: 12px; text-align: right; margin: 2px 4px 6px; background: none; border: 0; display: block; margin-left: auto; }
+
+  .yazma {
+    display: flex; gap: 8px; align-items: flex-end;
+    padding: 8px 10px calc(env(safe-area-inset-bottom) + 8px);
+    background: var(--zemin); border-top: 1px solid var(--cizgi);
+  }
+  .yazma textarea {
+    flex: 1; resize: none; max-height: 140px; min-height: 44px;
+    padding: 11px 14px; border-radius: 22px; border: 1px solid var(--cizgi);
+    background: var(--yuzey); outline: none; line-height: 1.35;
+  }
+  .gonder-btn {
+    width: 44px; height: 44px; border-radius: 50%; border: 0; background: var(--vurgu);
+    display: grid; place-items: center; flex: none;
+  }
+  .gonder-btn:disabled { opacity: .4; }
+  .gonder-btn svg { width: 20px; height: 20px; color: #fff; }
+
+  /* arkadaş ekle */
+  .sekmeler { display: flex; gap: 6px; padding: 12px 14px 4px; }
+  .sekme {
+    flex: 1; padding: 10px; border-radius: 12px; border: 0; background: var(--yuzey);
+    color: var(--soluk); font-weight: 600; font-size: 14px;
+  }
+  .sekme.secili { background: var(--vurgu); color: #fff; }
+  .bolum { display: none; padding: 16px 18px 24px; }
+  .bolum.acik { display: block; }
+  .qr-kart {
+    background: #fff; border-radius: 22px; padding: 18px; margin: 8px auto 16px;
+    width: min(320px, 100%); box-shadow: var(--golge);
+  }
+  .qr-kart canvas, .qr-kart img { width: 100%; height: auto; display: block; image-rendering: pixelated; }
+  .qr-ad { text-align: center; font-weight: 700; font-size: 20px; }
+  .qr-not { text-align: center; color: var(--soluk); font-size: 14px; margin: 4px 0 18px; }
+  .kod-kutu {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+    background: var(--yuzey2); border-radius: 12px; padding: 10px 12px; word-break: break-all; color: var(--soluk);
+  }
+  .kamera {
+    position: relative; width: min(340px, 100%); aspect-ratio: 1; margin: 8px auto 14px;
+    border-radius: 22px; overflow: hidden; background: #000;
+  }
+  .kamera video { width: 100%; height: 100%; object-fit: cover; }
+  .kamera .cerceve {
+    position: absolute; inset: 14%; border: 3px solid rgba(255,255,255,.85); border-radius: 18px;
+    box-shadow: 0 0 0 999px rgba(0,0,0,.35);
+  }
+  .bilgi { color: var(--soluk); font-size: 14px; text-align: center; }
+
+  /* ayarlar */
+  .grup { margin: 18px 14px 0; background: var(--yuzey); border-radius: 16px; overflow: hidden; }
+  .grup-baslik { color: var(--soluk); font-size: 13px; text-transform: uppercase; letter-spacing: .6px; margin: 22px 18px -10px; }
+  .oge { padding: 14px 16px; border-top: 1px solid var(--cizgi); }
+  .oge:first-child { border-top: 0; }
+  .oge small { color: var(--soluk); display: block; margin-top: 4px; font-size: 13px; }
+  .role-satir { display: flex; align-items: center; gap: 8px; font-size: 14px; padding: 10px 16px; border-top: 1px solid var(--cizgi); }
+  .role-satir:first-child { border-top: 0; }
+  .role-satir span:last-child { color: var(--soluk); margin-left: auto; font-size: 12px; }
+  .uyari-kutu { background: rgba(251,191,36,.12); color: var(--uyari); border-radius: 12px; padding: 12px; font-size: 14px; margin-bottom: 10px; }
+
+  /* bildirim */
+  #tost {
+    position: fixed; left: 50%; bottom: calc(env(safe-area-inset-bottom) + 90px); transform: translateX(-50%) translateY(20px);
+    background: var(--yuzey2); color: var(--yazi); padding: 10px 16px; border-radius: 12px;
+    box-shadow: var(--golge); opacity: 0; transition: .25s; pointer-events: none; z-index: 10; font-size: 14px;
+    max-width: calc(100% - 40px); text-align: center;
+  }
+  #tost.acik { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* diyalog */
+  #diyalog {
+    position: fixed; inset: 0; background: rgba(0,0,0,.5); display: none; align-items: center; justify-content: center;
+    z-index: 20; padding: 24px;
+  }
+  #diyalog.acik { display: flex; }
+  #diyalog .kutu { background: var(--yuzey); border-radius: 20px; padding: 22px; width: min(380px, 100%); box-shadow: var(--golge); }
+  #diyalog h3 { margin: 0 0 8px; font-size: 19px; }
+  #diyalog p { margin: 0 0 18px; color: var(--soluk); white-space: pre-wrap; }
+  #diyalog .dugmeler { display: flex; gap: 10px; }
+  #diyalog .dugmeler .btn { flex: 1; }
+</style>
+</head>
+<body>
+
+<!-- KARŞILAMA -->
+<section id="karsilama" class="ekran">
+  <div class="icerik">
+    <div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/><rect x="9" y="11" width="6" height="5" rx="1"/><path d="M10 11V9.5a2 2 0 0 1 4 0V11"/></svg></div>
+    <div id="k-adim1">
+      <h2>YagiMesaj</h2>
+      <p>Sunucusu olmayan, uçtan uca şifreli mesajlaşma.</p>
+      <div class="madde"><div class="m-ikon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></div><div><b>Kimse okuyamaz</b>Mesajın anahtarı sadece senin ve arkadaşının telefonunda.</div></div>
+      <div class="madde"><div class="m-ikon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21v-1a7 7 0 0 1 14 0v1"/><path d="M18 4l3 3m0-3l-3 3"/></svg></div><div><b>Hesap yok, numara yok</b>Arkadaşını QR kodla eklersin, o kadar.</div></div>
+      <div class="madde"><div class="m-ikon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg></div><div><b>Her yerde çalışır</b>iPhone, Android, bilgisayar. Arkadaşın başka şehirde olsa bile.</div></div>
+      <div class="yigin" style="margin-top:22px">
+        <input id="k-ad" class="alan" placeholder="Adın (arkadaşların bunu görecek)" maxlength="32" autocomplete="name">
+        <button id="k-basla" class="btn" disabled>Başla</button>
+      </div>
+      <button id="k-kurtar-ac" class="baglanti">Kurtarma anahtarım var</button>
+    </div>
+    <div id="k-adim2" style="display:none">
+      <h2>Geri yükle</h2>
+      <p>Daha önce kaydettiğin kurtarma anahtarını yapıştır. Mesajların geri gelir.</p>
+      <div class="yigin">
+        <input id="k-anahtar" class="alan" placeholder="nsec1..." autocomplete="off" autocapitalize="off" spellcheck="false">
+        <input id="k-ad2" class="alan" placeholder="Adın" maxlength="32">
+        <button id="k-geri-yukle" class="btn">Geri yükle</button>
+        <button id="k-geri" class="btn ikinci">Vazgeç</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- SOHBET LİSTESİ -->
+<section id="liste" class="ekran">
+  <div class="ust">
+    <h1><span class="y">Yagi</span>Mesaj</h1>
+    <button class="ikon-btn" id="l-ekle" aria-label="Arkadaş ekle"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="9" cy="8" r="4"/><path d="M2 21v-1a7 7 0 0 1 12-4.9M19 8v6M16 11h6"/></svg></button>
+    <button class="ikon-btn" id="l-ayarlar" aria-label="Ayarlar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+  </div>
+  <div class="kurulum-ipucu" id="ipucu"><span id="ipucu-metin"></span><button id="ipucu-kapat" aria-label="Kapat">×</button></div>
+  <div class="kaydir" id="kisiler"></div>
+  <div class="alt-bosluk"></div>
+</section>
+
+<!-- SOHBET -->
+<section id="sohbet" class="ekran">
+  <div class="ust">
+    <button class="ikon-btn" id="s-geri" aria-label="Geri"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg></button>
+    <div class="avatar" id="s-avatar" style="width:38px;height:38px;font-size:15px"></div>
+    <div class="baslik"><b id="s-ad"></b><small id="s-durum"></small></div>
+  </div>
+  <div class="kaydir" id="mesajlar"></div>
+  <div class="yazma">
+    <textarea id="s-metin" rows="1" placeholder="Mesaj" maxlength="4000"></textarea>
+    <button class="gonder-btn" id="s-gonder" disabled aria-label="Gönder"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+  </div>
+</section>
+
+<!-- ARKADAŞ EKLE -->
+<section id="ekle" class="ekran">
+  <div class="ust">
+    <button class="ikon-btn" id="e-geri" aria-label="Geri"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg></button>
+    <h1>Arkadaş ekle</h1>
+  </div>
+  <div class="sekmeler">
+    <button class="sekme secili" data-bolum="kodum">Kodum</button>
+    <button class="sekme" data-bolum="okut">Okut</button>
+    <button class="sekme" data-bolum="yapistir">Yapıştır</button>
+  </div>
+  <div class="kaydir">
+    <div class="bolum acik" id="b-kodum">
+      <div class="qr-kart"><canvas id="qr"></canvas></div>
+      <div class="qr-ad" id="qr-ad"></div>
+      <div class="qr-not">Arkadaşın bu kodu YagiMesaj'da okutsun.</div>
+      <div class="yigin">
+        <button class="btn" id="kod-paylas">Kodumu paylaş</button>
+        <button class="btn ikinci" id="kod-kopyala">Kodumu kopyala</button>
+      </div>
+    </div>
+    <div class="bolum" id="b-okut">
+      <div class="kamera"><video id="video" playsinline muted></video><div class="cerceve"></div></div>
+      <div class="bilgi" id="okut-bilgi">Arkadaşının QR kodunu çerçeveye getir.</div>
+    </div>
+    <div class="bolum" id="b-yapistir">
+      <p class="bilgi" style="text-align:left;margin:0 0 12px">Arkadaşının sana gönderdiği kodu ya da linki yapıştır.</p>
+      <div class="yigin">
+        <textarea id="yapistir-alan" class="alan" rows="4" placeholder="npub1... ya da paylaşım linki" autocapitalize="off" spellcheck="false"></textarea>
+        <input id="yapistir-ad" class="alan" placeholder="Ona ne ad verelim? (isteğe bağlı)" maxlength="32">
+        <button class="btn" id="yapistir-ekle">Ekle</button>
+      </div>
+    </div>
+  </div>
+  <div class="alt-bosluk"></div>
+</section>
+
+<!-- AYARLAR -->
+<section id="ayarlar" class="ekran">
+  <div class="ust">
+    <button class="ikon-btn" id="a-geri" aria-label="Geri"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg></button>
+    <h1>Ayarlar</h1>
+  </div>
+  <div class="kaydir">
+    <div class="grup-baslik">Profil</div>
+    <div class="grup"><div class="oge yigin">
+      <input id="a-ad" class="alan" maxlength="32" placeholder="Adın">
+      <button class="btn ikinci" id="a-ad-kaydet">Adı kaydet</button>
+    </div></div>
+
+    <div class="grup-baslik">Kurtarma anahtarı</div>
+    <div class="grup"><div class="oge">
+      <div class="uyari-kutu">Telefonunu kaybedersen ya da uygulamayı silersen hesabın ve mesajların bu anahtarla geri gelir. <b>Bir yere yaz, kimseye gösterme.</b> Elinde olan herkes senin yerine mesaj okuyup yazabilir.</div>
+      <div class="kod-kutu" id="a-anahtar">•••••••••••••••••••••••••••••••</div>
+      <div class="yigin" style="margin-top:10px">
+        <button class="btn ikinci" id="a-anahtar-goster">Göster</button>
+        <button class="btn ikinci" id="a-anahtar-kopyala">Kopyala</button>
+      </div>
+    </div></div>
+
+    <div class="grup-baslik">Bağlantı</div>
+    <div class="grup" id="a-roleler"></div>
+    <p class="bilgi" style="margin:10px 18px 0;text-align:left">Mesajlar bu ücretsiz, herkese açık posta noktalarına <b>kilitli zarf</b> olarak bırakılır. Zarfın içini ve kimin kime yazdığını göremezler.</p>
+
+    <div class="grup-baslik">Tehlikeli bölge</div>
+    <div class="grup"><div class="oge">
+      <button class="btn tehlike" id="a-sil">Bu cihazdaki her şeyi sil</button>
+      <small>Kurtarma anahtarını kaydetmediysen mesajların ve hesabın kalıcı olarak gider.</small>
+    </div></div>
+    <p class="bilgi" style="margin:24px 0 30px" id="a-surum"></p>
+  </div>
+  <div class="alt-bosluk"></div>
+</section>
+
+<div id="tost"></div>
+<div id="diyalog"><div class="kutu"><h3 id="d-baslik"></h3><p id="d-metin"></p><div class="dugmeler"><button class="btn ikinci" id="d-hayir">Vazgeç</button><button class="btn" id="d-evet">Tamam</button></div></div></div>
+
+<script src="lib/qrcode.min.js"></script>
+<script src="lib/jsqr.min.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>

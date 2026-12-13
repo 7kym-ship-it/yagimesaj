@@ -7,7 +7,7 @@ import {
 } from './lib/nostr.js'
 import { vapidOlustur, vapidAcik, vapidYetki, pushSifrele, b64u } from './bildirim.js'
 
-const SURUM = '0.6.1'
+const SURUM = '0.6.2'
 // Türkiye'den ölçüldü (13 Aralık 2026): hepsi kimliği her seferinde değişen şifreli zarfı
 // kabul edip '#p' aramasıyla geri veriyor. Elenenler: relay.damus.io, relay.0xchat.com,
 // nostr.oxtr.dev (bağlanamadı), relay.nostr.net (standart dışı kimlik isteği),
@@ -809,12 +809,18 @@ function medyaHatasi(h, video) {
   console.warn('medya', n, h?.message)
   if (['NotAllowedError', 'SecurityError', 'PermissionDeniedError'].includes(n)) {
     const ua = navigator.userAgent
+    const sistem = /by system/i.test(h?.message || '')            // Chrome'un kendisinin mikrofon izni kapalı
+    const kurulu = window.matchMedia('(display-mode: standalone)').matches
     const nasil = iosBilgi()
       ? `iPhone'da Ayarlar → Safari → ${ad} → "Sor" ya da "İzin Ver" yap. Sonra YagiMesaj'ı tamamen kapatıp yeniden aç ve tekrar ara; izin sorunca "İzin Ver" de.`
       : /android/i.test(ua)
-        ? `Chrome'da ⋮ → Ayarlar → Site ayarları → ${ad} → 7kym-ship-it.github.io için "İzin ver" yap, sonra uygulamayı kapatıp aç.`
+        ? (sistem
+          ? `Chrome'un kendi ${ad.toLowerCase()} izni kapalı. Telefonun Ayarlar → Uygulamalar → Chrome → İzinler → ${ad} → "Uygulama kullanılırken izin ver" yap, sonra YagiMesaj'ı kapatıp aç.`
+          : kurulu
+            ? `Ana ekrandaki YagiMesaj ikonuna basılı tut → ⓘ (Uygulama bilgisi) → İzinler / Site ayarları → ${ad} → "İzin ver". Sonra YagiMesaj'ı kapatıp aç. Bulamazsan: Chrome → ⋮ → Ayarlar → Site ayarları → ${ad} → 7kym-ship-it.github.io → İzin ver.`
+            : `Adres çubuğunun solundaki simgeye dokun → İzinler → ${ad} → "İzin ver", sonra sayfayı yenile.`)
         : `Adres çubuğunun solundaki kilit/ayar simgesine tıkla → ${ad} → "İzin ver", sonra sayfayı yenile. (Claude uygulamasının içindeki tarayıcı ${neyi} erişimi hiç vermez; normal tarayıcıda aç.)`
-    sor(`${ad} izni yok`, `Aramak için YagiMesaj'ın ${neyi} erişmesi gerekiyor. ${nasil}`, 'Tamam')
+    sor(`${ad} izni yok`, `Aramak için YagiMesaj'ın ${neyi} erişmesi gerekiyor. Telefon bu izni daha önce kapatmış, o yüzden soramıyor. Bir kerelik açman yeterli: ${nasil}`, 'Tamam')
   } else if (['NotFoundError', 'DevicesNotFoundError'].includes(n)) {
     tost(video ? 'Kamera ya da mikrofon bulunamadı' : 'Mikrofon bulunamadı')
   } else if (['NotReadableError', 'TrackStartError', 'AbortError'].includes(n)) {

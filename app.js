@@ -7,7 +7,7 @@ import {
 } from './lib/nostr.js'
 import { vapidOlustur, vapidAcik, vapidYetki, pushSifrele, b64u } from './bildirim.js'
 
-const SURUM = '0.6.2'
+const SURUM = '0.6.3'
 // Türkiye'den ölçüldü (13 Aralık 2026): hepsi kimliği her seferinde değişen şifreli zarfı
 // kabul edip '#p' aramasıyla geri veriyor. Elenenler: relay.damus.io, relay.0xchat.com,
 // nostr.oxtr.dev (bağlanamadı), relay.nostr.net (standart dışı kimlik isteği),
@@ -861,7 +861,10 @@ async function aramaBaslat(kisi, video) {
   if (!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection) { tost('Bu tarayıcı aramayı desteklemiyor'); return }
   if (!navigator.onLine) { tost('İnternet yok'); return }
   const cid = bytesToHex(crypto.getRandomValues(new Uint8Array(12)))
-  A = { cid, kisi, yon: 'giden', video, durum: 'hazirlaniyor' }
+  // Ses motorunu dokunuş anında aç (iPhone sonradan açılan sesi susturur); bekleme sesi bunu kullanır
+  let sesBaglam = null
+  try { sesBaglam = new (window.AudioContext || window.webkitAudioContext)(); sesBaglam.resume() } catch {}
+  A = { cid, kisi, yon: 'giden', video, durum: 'hazirlaniyor', sesBaglam }
   aramaCiz()
   try { A.yerel = await medyaAl(video) } catch (h) {
     A = null; aramaCiz()
@@ -952,6 +955,8 @@ async function aramaBitir(neden, yazi = '', cevapsiz = false) {
   A = null
   bitenAramalar.add(a.cid)
   zilCal(false)
+  geriDonusSesi(false)
+  try { a.sesBaglam?.close() } catch {}
   clearTimeout(a.zaman); clearTimeout(a.kopma)
   if (neden) sinyalYolla(a.kisi, ARAMA_BITIR, { cid: a.cid, neden })
   try { a.pc?.close() } catch {}
@@ -985,9 +990,35 @@ function yerelGoster() {
   if (A?.video && A.yerel) { $('ar-yerel').srcObject = A.yerel; $('ar-yerel').play().catch(() => {}) }
 }
 
+// Arayan tarafta "dıt… dıt…" (Türkiye'deki çalma sesi gibi: 425 Hz, 1 sn çal, 4 sn bekle)
+let geriDonus = null
+function geriDonusSesi(ac) {
+  if (!ac) { if (geriDonus) { clearInterval(geriDonus.t); try { geriDonus.o.stop() } catch {} ; geriDonus = null } return }
+  if (geriDonus || !A?.sesBaglam) return
+  const ctx = A.sesBaglam
+  try {
+    ctx.resume()
+    const o = ctx.createOscillator(), g = ctx.createGain()
+    o.frequency.value = 425; o.type = 'sine'
+    g.gain.value = 0
+    o.connect(g).connect(ctx.destination); o.start()
+    const dit = () => {
+      const t = ctx.currentTime
+      g.gain.cancelScheduledValues(t)
+      g.gain.setValueAtTime(0, t)
+      g.gain.linearRampToValueAtTime(0.18, t + 0.03)
+      g.gain.setValueAtTime(0.18, t + 0.97)
+      g.gain.linearRampToValueAtTime(0, t + 1)
+    }
+    dit()
+    geriDonus = { o, t: setInterval(dit, 5000) }
+  } catch {}
+}
+
 function aramaCiz() {
   const ekran = $('arama')
   clearInterval(aramaCiz.sayac)
+  geriDonusSesi(!!A && A.yon === 'giden' && A.durum === 'caliyor')
   if (!A) { ekran.classList.remove('acik', 'video', 'gelen'); return }
   const k = D.kisiler.get(A.kisi) || { ad: 'Bilinmeyen' }
   ekran.classList.add('acik')
@@ -2059,7 +2090,7 @@ async function ana() {
 ana()
 
 // test ve hata ayıklama için (konsoldan durum görmek)
-window.__yagimesaj = { D, db, kodCoz, npub, paylasimLinki, bagliSayisi, SURUM, aboneligiHazirla, biletleriPaylas, fotoBirlestir, eskiParcalariSil, silmeKuyrugunuGonder, aramaDurumu: () => A && { durum: A.durum, yon: A.yon, video: A.video, bas: A.bas },
+window.__yagimesaj = { D, db, kodCoz, npub, paylasimLinki, bagliSayisi, SURUM, aboneligiHazirla, biletleriPaylas, fotoBirlestir, eskiParcalariSil, silmeKuyrugunuGonder, aramaDurumu: () => A && { durum: A.durum, yon: A.yon, video: A.video, bas: A.bas, beklemeSesi: !!geriDonus },
   aramaIstatistik: async () => {
     if (!A?.pc) return null
     let ses = 0, goruntu = 0

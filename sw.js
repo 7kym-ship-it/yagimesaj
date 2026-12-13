@@ -1,6 +1,6 @@
 // YagiMesaj arka plan çalışanı: uygulama internetsiz de açılsın, kapalıyken bildirim göstersin.
 // Önce ağdan dener (güncel sürüm gelsin), olmazsa kayıtlı kopyayı verir.
-const ONBELLEK = 'yagimesaj-0.3.0'
+const ONBELLEK = 'yagimesaj-0.3.1'
 const DOSYALAR = [
   './', 'index.html', 'app.js', 'bildirim.js', 'manifest.webmanifest',
   'lib/nostr.js', 'lib/qrcode.min.js', 'lib/jsqr.min.js',
@@ -25,7 +25,8 @@ self.addEventListener('fetch', (e) => {
   e.respondWith((async () => {
     const zaman = new Promise((r) => setTimeout(() => r(null), 3500))
     try {
-      const yanit = await Promise.race([fetch(istek), zaman])
+      // 'no-cache': tarayıcının 10 dakikalık önbelleğini atla, sunucuya sor (değişmediyse hızlı 304 döner)
+      const yanit = await Promise.race([fetch(istek.url, { cache: 'no-cache', credentials: 'same-origin' }), zaman])
       if (yanit && yanit.ok) {
         const kopya = yanit.clone()
         caches.open(ONBELLEK).then((c) => c.put(istek, kopya))

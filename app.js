@@ -7,7 +7,7 @@ import {
 } from './lib/nostr.js'
 import { vapidOlustur, vapidAcik, vapidYetki, pushSifrele, b64u } from './bildirim.js'
 
-const SURUM = '0.3.0'
+const SURUM = '0.3.1'
 // Türkiye'den ölçüldü (13 Aralık 2026): hepsi kimliği her seferinde değişen şifreli zarfı
 // kabul edip '#p' aramasıyla geri veriyor. Elenenler: relay.damus.io, relay.0xchat.com,
 // nostr.oxtr.dev (bağlanamadı), relay.nostr.net (standart dışı kimlik isteği),
@@ -1372,6 +1372,14 @@ function basla() {
 }
 
 async function ana() {
+  // Sayfa ile kod farklı sürümden geldiyse (önbellek) bir kere ikisini de taze yükle
+  const sayfaSurumu = document.querySelector('meta[name="yagimesaj-surum"]')?.content
+  if (sayfaSurumu !== SURUM && !sessionStorage.getItem('tazeYukleme')) {
+    sessionStorage.setItem('tazeYukleme', '1')
+    await Promise.all([location.pathname, 'app.js', 'bildirim.js', 'sw.js'].map((u) => fetch(u, { cache: 'reload' }).catch(() => {})))
+    location.reload()
+    return
+  }
   olaylariBagla()
   if ('serviceWorker' in navigator && isSecureContext) {
     navigator.serviceWorker.register('sw.js').catch(() => {})

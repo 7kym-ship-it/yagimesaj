@@ -2,7 +2,7 @@
 <html lang="tr">
 <head>
 <meta charset="utf-8">
-<meta name="yagimesaj-surum" content="0.4.0">
+<meta name="yagimesaj-surum" content="0.5.0">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>YagiMesaj</title>
 <meta name="description" content="Sunucusuz, uçtan uca şifreli mesajlaşma">
@@ -190,6 +190,16 @@
   .ben .balon .alt .durum-ik.goruldu { color: #7ff0ff; opacity: 1; }
   .ben .balon .alt:has(.goruldu) { opacity: .95; }
   .yaziyor { color: var(--vurgu2); font-style: italic; }
+  .balon { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  .balon .silindi { font-style: italic; opacity: .7; }
+  #menu { position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 40; display: none; align-items: flex-end; justify-content: center; }
+  #menu.acik { display: flex; }
+  #menu .kutu { width: min(480px, 100%); padding: 8px 10px calc(env(safe-area-inset-bottom) + 10px); display: flex; flex-direction: column; gap: 6px;
+    animation: menuGel .18s ease-out; }
+  @keyframes menuGel { from { transform: translateY(30px); opacity: 0 } to { transform: none; opacity: 1 } }
+  .menu-oge { border: 0; background: var(--yuzey); color: var(--yazi); font-size: 17px; padding: 15px; border-radius: 14px; text-align: center; }
+  .menu-oge.tehlike { color: var(--hata); }
+  .menu-oge.vazgec { font-weight: 600; margin-top: 4px; }
   .anahtar-satir { display: flex; align-items: center; justify-content: space-between; gap: 14px; cursor: pointer; }
   .anahtar-satir small { color: var(--soluk); font-size: 13px; }
   .dugme-anahtar { appearance: none; -webkit-appearance: none; flex: none; width: 50px; height: 30px; border-radius: 15px;
@@ -469,6 +479,7 @@
   </div>
 </div>
 <div id="tost"></div>
+<div id="menu"><div class="kutu" id="menu-kutu"></div></div>
 <div id="diyalog"><div class="kutu"><h3 id="d-baslik"></h3><p id="d-metin"></p><div class="dugmeler"><button class="btn ikinci" id="d-hayir">Vazgeç</button><button class="btn" id="d-evet">Tamam</button></div></div></div>
 
 <script src="lib/qrcode.min.js"></script>

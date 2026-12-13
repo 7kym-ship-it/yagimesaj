@@ -2,7 +2,7 @@
 <html lang="tr">
 <head>
 <meta charset="utf-8">
-<meta name="yagimesaj-surum" content="0.3.1">
+<meta name="yagimesaj-surum" content="0.4.0">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>YagiMesaj</title>
 <meta name="description" content="Sunucusuz, uçtan uca şifreli mesajlaşma">
@@ -185,6 +185,19 @@
   .onu .balon { border-bottom-left-radius: 6px; }
   .balon .alt { display: flex; justify-content: flex-end; align-items: center; gap: 4px; font-size: 11px; opacity: .7; margin-top: 2px; }
   .balon .alt svg { width: 14px; height: 14px; }
+  .balon .alt .durum-ik { display: inline-flex; }
+  .balon .alt .durum-ik.teslim svg, .balon .alt .durum-ik.goruldu svg { width: 19px; height: 16px; }
+  .ben .balon .alt .durum-ik.goruldu { color: #7ff0ff; opacity: 1; }
+  .ben .balon .alt:has(.goruldu) { opacity: .95; }
+  .yaziyor { color: var(--vurgu2); font-style: italic; }
+  .anahtar-satir { display: flex; align-items: center; justify-content: space-between; gap: 14px; cursor: pointer; }
+  .anahtar-satir small { color: var(--soluk); font-size: 13px; }
+  .dugme-anahtar { appearance: none; -webkit-appearance: none; flex: none; width: 50px; height: 30px; border-radius: 15px;
+    background: var(--cizgi); position: relative; transition: background .2s; cursor: pointer; margin: 0; }
+  .dugme-anahtar::after { content: ''; position: absolute; top: 3px; left: 3px; width: 24px; height: 24px; border-radius: 50%;
+    background: #fff; transition: transform .2s; box-shadow: 0 1px 3px rgba(0,0,0,.3); }
+  .dugme-anahtar:checked { background: var(--vurgu); }
+  .dugme-anahtar:checked::after { transform: translateX(20px); }
   .balon.hatali { outline: 1px solid var(--hata); }
   .foto-balon { padding: 4px 4px 4px; }
   .foto-balon .alt { padding: 0 6px 2px; }
@@ -417,6 +430,12 @@
         <button class="btn ikinci" id="a-bildirim-dene" hidden>Kendime deneme bildirimi gönder</button>
       </div>
     </div></div>
+
+    <div class="grup-baslik">Gizlilik</div>
+    <div class="grup"><label class="oge anahtar-satir">
+      <span><b>Görüldü ve yazıyor bilgisi</b><br><small>Kapatırsan arkadaşların mesajını okuduğunu ve yazdığını görmez. "Telefonuna ulaştı" bilgisi yine gider.</small></span>
+      <input type="checkbox" id="a-goruldu" class="dugme-anahtar">
+    </label></div>
 
     <div class="grup-baslik">Kurtarma anahtarı</div>
     <div class="grup"><div class="oge">

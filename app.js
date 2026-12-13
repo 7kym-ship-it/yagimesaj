@@ -2,12 +2,12 @@
 // Mesajlar NIP-17 "hediye paketi" zarflarıyla (NIP-44 şifreleme) herkese açık
 // Nostr rölelerine bırakılır. Röle zarfın içini de, gerçek göndereni de göremez.
 import {
-  generateSecretKey, getPublicKey, finalizeEvent, getEventHash,
+  generateSecretKey, getPublicKey, finalizeEvent, verifyEvent, getEventHash,
   SimplePool, nip19, nip44, nip59, bytesToHex, hexToBytes,
 } from './lib/nostr.js'
 import { vapidOlustur, vapidAcik, vapidYetki, pushSifrele, b64u } from './bildirim.js'
 
-const SURUM = '0.3.1'
+const SURUM = '0.4.0'
 // Türkiye'den ölçüldü (13 Aralık 2026): hepsi kimliği her seferinde değişen şifreli zarfı
 // kabul edip '#p' aramasıyla geri veriyor. Elenenler: relay.damus.io, relay.0xchat.com,
 // nostr.oxtr.dev (bağlanamadı), relay.nostr.net (standart dışı kimlik isteği),
@@ -37,6 +37,14 @@ const BILET_TURU = 7101
 // Fotoğraf: imzalı "içindekiler" mesajı + ayrı şifreli parçalar. Parçaların doğruluğu
 // içindekilerdeki parmak izleriyle (SHA-256) kontrol edilir, bu yüzden parçalar imzasız olabilir.
 const FOTO_TURU = 7102
+// Makbuz: "teslim edildi" / "görüldü" (şifreli, sadece mesajı gönderene)
+const MAKBUZ_TURU = 7103
+// "Yazıyor…": röleler saklamaz, sadece o an dinleyene iletir (geçici zarf)
+const YAZIYOR_TURU = 7104
+const GECICI_ZARF = 21059
+const YAZIYOR_ROLELER = ['wss://nostr.mom', 'wss://nos.lol', 'wss://relay.snort.social', 'wss://nostr.data.haus']
+const DURUM_SIRA = { hata: 0, bekliyor: 0, gonderiliyor: 1, iletildi: 2, teslim: 3, goruldu: 4 }
+const MAKBUZ_GUN = 7    // daha eski mesajlar için makbuz gönderilmez (ör. geri yüklemede)
 const PARCA_ISARET = 'yp1'
 const PARCA_BOY = 40700          // base64 karakter: şifreli zarf 64KB röle sınırının altında kalsın (~55KB)
 const FOTO_HEDEF = 320 * 1024    // küçültme hedefi
@@ -99,6 +107,7 @@ const D = {
   gorulen: new Set(),
   kurulumOlayi: null,
   vapid: null, abone: null, biletler: {}, biletGonderildi: {}, araci: '',
+  yaziyor: new Map(),   // kişi → zamanlayıcı
 }
 
 function yerelMi() { return ['localhost', '127.0.0.1'].includes(location.hostname) }
@@ -188,7 +197,7 @@ function aboneOl() {
   let ilkEose = true
   D.abonelik = D.havuz.subscribeMany(
     D.roleler,
-    { kinds: [1059], '#p': [D.pk], since },
+    { kinds: [1059, GECICI_ZARF], '#p': [D.pk], since },
     {
       onauth: imzala,
       onevent: (e) => { zarfGeldi(e).catch((h) => console.warn('zarf', h)) },
@@ -210,7 +219,7 @@ function bagliSayisi() {
 function baglantiGoster() {
   const n = bagliSayisi(), top = D.roleler.length
   const el = $('s-durum')
-  if (el) {
+  if (el && !(D.aktif && D.yaziyor.has(D.aktif))) {
     const nokta = n === 0 ? 'hata' : n < Math.ceil(top / 2) ? 'uyari' : 'iyi'
     el.innerHTML = ''
     const s = document.createElement('span'); s.className = 'durum-nokta ' + nokta
@@ -272,11 +281,18 @@ async function yayinla(m) {
     const kac = (await onaSonuc).filter((s) => s.status === 'fulfilled').length
     m.durum = kac > 0 ? 'iletildi' : (navigator.onLine ? 'hata' : 'bekliyor')
     if (m.durum === 'iletildi') { delete m.zarflar; bildirimGonder(m.kisi, m.metin) }
-    await db.put('mesajlar', m)
+    await durumuKoruyarakKaydet(m)
   } finally {
     yayinlaniyor.delete(m.id)
   }
   sohbetCiz()
+}
+
+// Gönderim bitmeden arkadaştan "teslim/görüldü" gelmiş olabilir: durumu asla geri düşürme
+async function durumuKoruyarakKaydet(m) {
+  const g = await db.get('mesajlar', m.id)
+  if (g && (DURUM_SIRA[g.durum] ?? 0) > (DURUM_SIRA[m.durum] ?? 0)) { m.durum = g.durum; delete m.zarflar; delete m.ilerleme }
+  await db.put('mesajlar', m)
 }
 
 async function bekleyenleriGonder() {
@@ -296,6 +312,7 @@ const sira = (a, b) => (a.ms ?? a.t * 1000) - (b.ms ?? b.t * 1000) || (a.id < b.
 async function zarfGeldi(w) {
   if (D.gorulen.has(w.id)) return
   D.gorulen.add(w.id)
+  if (w.kind === GECICI_ZARF) { yaziyorGeldi(w); return }   // kalıcı değil, veritabanına yazılmaz
   if (await db.get('zarflar', w.id)) return
   await db.put('zarflar', 1, w.id)
 
@@ -308,6 +325,7 @@ async function zarfGeldi(w) {
   try { r = nip59.unwrapEvent(w, D.sk) } catch { return }   // mühür ve gönderen burada doğrulanır
   if (typeof r.content !== 'string' || getEventHash(r) !== r.id) return   // sahte mesaj numarası
   if (r.kind === BILET_TURU) { await biletGeldi(r); return }
+  if (r.kind === MAKBUZ_TURU) { await makbuzGeldi(r); return }
   let foto = null
   if (r.kind === FOTO_TURU) {
     foto = fotoIcindekiler(r.content)
@@ -325,7 +343,7 @@ async function zarfGeldi(w) {
 
   const varolan = await db.get('mesajlar', r.id)
   if (varolan) {
-    if (benden && varolan.durum !== 'iletildi' && !foto) {
+    if (benden && (DURUM_SIRA[varolan.durum] ?? 0) < DURUM_SIRA.iletildi && !foto) {
       varolan.durum = 'iletildi'; delete varolan.zarflar
       await db.put('mesajlar', varolan); sohbetCiz()
     }
@@ -334,6 +352,10 @@ async function zarfGeldi(w) {
   const m = { id: r.id, kisi: karsi, benden, metin: foto ? '📷 Fotoğraf' : r.content, t, ms: msOku(r, t),
     durum: benden ? 'iletildi' : 'alindi' }
   if (foto) { m.tur = 'foto'; m.foto = { ...foto, gelen: 0, hazir: false } }
+  if (!benden) {
+    m.makbuz = t > simdi - MAKBUZ_GUN * 86400 ? 0 : 2    // 0: hiç gönderilmedi, 1: teslim, 2: görüldü
+    if (D.yaziyor.delete(karsi)) yaziyorGoster()
+  }
   await db.put('mesajlar', m)
   if (foto) await db.put('fotolar', { f: foto.f, mesajId: m.id, tamam: false })
 
@@ -352,6 +374,125 @@ async function zarfGeldi(w) {
   if (D.aktif === karsi) sohbetCiz()
   listeCiz()
   if (foto) fotoBirlestir(foto.f)
+  if (!benden && m.makbuz === 0) makbuzlariGonder()
+}
+
+// ───────────────────────── Teslim / görüldü / yazıyor ─────────────────────────
+const gorulduAcik = () => localStorage.getItem('gorulduKapali') !== '1'
+
+// Gönderen tarafı: arkadaştan gelen makbuz mesajlarımın durumunu yükseltir (hiç düşürmez)
+async function makbuzGeldi(r) {
+  let v
+  try { v = JSON.parse(r.content) } catch { return }
+  if (!v || !['teslim', 'goruldu'].includes(v.tur) || !Array.isArray(v.ids)) return
+  let degisti = false
+  for (const id of v.ids.slice(0, 300)) {
+    if (typeof id !== 'string' || !HEX(64).test(id)) continue
+    const m = await db.get('mesajlar', id)
+    if (!m || !m.benden || m.kisi !== r.pubkey) continue      // sadece mesajın alıcısı işaretleyebilir
+    if ((DURUM_SIRA[m.durum] ?? 0) >= DURUM_SIRA[v.tur]) continue
+    m.durum = v.tur
+    delete m.zarflar; delete m.ilerleme                          // alıcı aldıysa yeniden göndermeye gerek yok
+    await db.put('mesajlar', m)
+    degisti = true
+  }
+  if (degisti && D.aktif === r.pubkey) sohbetCiz()
+}
+
+// Alıcı tarafı: teslim/görüldü bilgisini toplu gönderir. Gönderemezse sonra tekrar dener.
+let makbuzZamanlayici = null, makbuzGonderiliyor = false
+function makbuzlariGonder(gecikme = 800) {
+  clearTimeout(makbuzZamanlayici)
+  makbuzZamanlayici = setTimeout(() => makbuzTuru().catch((h) => console.warn('makbuz', h)), gecikme)
+}
+async function makbuzTuru() {
+  if (makbuzGonderiliyor || !D.havuz || !navigator.onLine) return
+  makbuzGonderiliyor = true
+  try {
+    const sinir = now() - MAKBUZ_GUN * 86400
+    const gruplar = new Map()   // kisi → { teslim: [m], goruldu: [m] }
+    for (const m of await db.all('mesajlar')) {
+      if (m.benden || m.makbuz === undefined || m.makbuz >= 2 || m.t < sinir) continue
+      const tur = m.goruldu && gorulduAcik() ? 'goruldu' : m.makbuz < 1 ? 'teslim' : null
+      if (!tur) continue
+      if (!gruplar.has(m.kisi)) gruplar.set(m.kisi, { teslim: [], goruldu: [] })
+      gruplar.get(m.kisi)[tur].push(m)
+    }
+    for (const [kisi, g] of gruplar) {
+      for (const tur of ['goruldu', 'teslim']) {
+        for (let i = 0; i < g[tur].length; i += 200) {
+          const dilim = g[tur].slice(i, i + 200)
+          const rumor = nip59.createRumor({ kind: MAKBUZ_TURU, created_at: now(), tags: [['p', kisi]],
+            content: JSON.stringify({ tur, ids: dilim.map((m) => m.id) }) }, D.sk)
+          const w = nip59.createWrap(nip59.createSeal(rumor, D.sk, kisi), kisi)
+          const sonuc = await Promise.allSettled(D.havuz.publish(D.roleler, w, { onauth: imzala }).map((p) => zamanAsimi(p, 15000)))
+          if (!sonuc.some((x) => x.status === 'fulfilled')) continue
+          for (const m of dilim) {
+            const g2 = await db.get('mesajlar', m.id); if (!g2) continue
+            g2.makbuz = Math.max(g2.makbuz || 0, tur === 'goruldu' ? 2 : 1)
+            await db.put('mesajlar', g2)
+          }
+        }
+      }
+    }
+  } finally { makbuzGonderiliyor = false }
+}
+
+// Sohbet ekranda açıkken görünen gelen mesajları "görüldü" işaretle
+async function gorulenleriIsaretle(mesajlar) {
+  if (document.hidden) return
+  let var_ = false
+  for (const m of mesajlar) {
+    if (m.benden || m.goruldu || m.makbuz === undefined || m.makbuz >= 2) continue
+    const g = await db.get('mesajlar', m.id); if (!g) continue
+    g.goruldu = true; await db.put('mesajlar', g); var_ = true
+  }
+  if (var_ && gorulduAcik()) makbuzlariGonder(400)
+}
+
+// "Yazıyor…": en fazla 3 saniyede bir haber verilir, karşı tarafta 6 saniye görünür
+let sonYaziyor = 0
+function yaziyorHaberVer() {
+  const kime = D.aktif
+  if (!kime || !D.havuz || !navigator.onLine || !gorulduAcik() || Date.now() - sonYaziyor < 3000) return
+  sonYaziyor = Date.now()
+  const rumor = nip59.createRumor({ kind: YAZIYOR_TURU, content: '', created_at: now(), tags: [['p', kime]] }, D.sk)
+  const muhur = nip59.createSeal(rumor, D.sk, kime)
+  const gecici = generateSecretKey()
+  const w = finalizeEvent({ kind: GECICI_ZARF, created_at: now(), tags: [['p', kime]],
+    content: nip44.encrypt(JSON.stringify(muhur), nip44.getConversationKey(gecici, kime)) }, gecici)
+  const roleler = YAZIYOR_ROLELER.filter((r) => D.roleler.some((x) => adresAyni(x, r)))
+  D.havuz.publish(roleler.length ? roleler : D.roleler, w).forEach((p) => p.catch(() => {}))
+}
+
+// Geçici zarfı aç: kütüphanenin açıcısı sadece kalıcı zarf türünü kabul ettiği için aynı kontrolleri burada yapıyoruz
+function geciciZarfAc(w) {
+  const kapali = (e, sk) => JSON.parse(nip44.decrypt(e.content, nip44.getConversationKey(sk, e.pubkey)))
+  const muhur = kapali(w, D.sk)
+  if (muhur.kind !== 13 || !verifyEvent(muhur)) throw new Error('mühür geçersiz')
+  const r = kapali(muhur, D.sk)
+  if (r.pubkey !== muhur.pubkey || getEventHash(r) !== r.id) throw new Error('gönderen tutmuyor')
+  return r
+}
+
+function yaziyorGeldi(w) {
+  let r
+  try { r = geciciZarfAc(w) } catch { return }
+  if (r.kind !== YAZIYOR_TURU || !D.kisiler.has(r.pubkey) || Math.abs(now() - r.created_at) > 20) return
+  clearTimeout(D.yaziyor.get(r.pubkey))
+  D.yaziyor.set(r.pubkey, setTimeout(() => { D.yaziyor.delete(r.pubkey); yaziyorGoster() }, 6000))
+  yaziyorGoster()
+}
+
+function yaziyorGoster() {
+  if (D.aktif) {
+    if (D.yaziyor.has(D.aktif)) {
+      const el = $('s-durum'); el.innerHTML = ''
+      const s = document.createElement('span'); s.className = 'yaziyor'; s.textContent = 'yazıyor…'
+      el.append(s)
+    } else baglantiGoster()
+  }
+  if ($('liste').classList.contains('acik')) listeCiz()
 }
 
 // ───────────────────────── Fotoğraflar ─────────────────────────
@@ -536,7 +677,7 @@ async function fotoYayinla(m) {
     for (const w of z.bana) D.havuz.publish(rBana, w, { onauth: imzala }).forEach((p) => p.catch(() => {}))
     D.havuz.publish(D.roleler, z.bas[1], { onauth: imzala }).forEach((p) => p.catch(() => {}))
     m.durum = 'iletildi'; delete m.zarflar; delete m.ilerleme
-    await db.put('mesajlar', m)
+    await durumuKoruyarakKaydet(m)
     bildirimGonder(m.kisi, '📷 Fotoğraf')
   } else {
     m.durum = navigator.onLine ? 'hata' : 'bekliyor'
@@ -795,6 +936,7 @@ function ekranAc(ad) {
 const SVG = {
   saat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l2.5 2"/></svg>',
   tik: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+  ciftTik: '<svg viewBox="0 0 28 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12.5l4.5 4.5L16.5 7.5"/><path d="M12.5 16l1 1L23 7.5"/></svg>',
   uyari: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5v.01"/></svg>',
   bos: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg>',
 }
@@ -826,7 +968,8 @@ function listeCiz() {
     s1.append(ad, z)
     const s2 = document.createElement('div'); s2.className = 'satir'
     const on = document.createElement('span'); on.className = 'onizle'
-    on.textContent = k.son_metin || 'Merhaba de 👋'
+    on.textContent = D.yaziyor.has(k.pk) ? 'yazıyor…' : (k.son_metin || 'Merhaba de 👋')
+    if (D.yaziyor.has(k.pk)) on.classList.add('yaziyor')
     s2.append(on)
     if (k.okunmamis > 0) {
       const r = document.createElement('span'); r.className = 'rozet'
@@ -888,8 +1031,11 @@ function sohbetCiz(zorlaAsagi = false) {
       alt.append(saat)
       if (m.benden) {
         const ik = document.createElement('span')
-        ik.innerHTML = m.durum === 'iletildi' ? SVG.tik : m.durum === 'hata' ? SVG.uyari : SVG.saat
-        ik.title = { iletildi: 'İletildi', hata: 'Gönderilemedi', bekliyor: 'İnternet bekleniyor', gonderiliyor: 'Gönderiliyor' }[m.durum] || ''
+        ik.innerHTML = m.durum === 'goruldu' || m.durum === 'teslim' ? SVG.ciftTik
+          : m.durum === 'iletildi' ? SVG.tik : m.durum === 'hata' ? SVG.uyari : SVG.saat
+        ik.className = 'durum-ik ' + m.durum
+        ik.title = { goruldu: 'Görüldü', teslim: 'Telefonuna ulaştı', iletildi: 'Gönderildi', hata: 'Gönderilemedi',
+          bekliyor: 'İnternet bekleniyor', gonderiliyor: 'Gönderiliyor' }[m.durum] || ''
         alt.append(ik)
         if (m.durum === 'hata') b.classList.add('hatali')
       }
@@ -914,6 +1060,7 @@ function sohbetCiz(zorlaAsagi = false) {
     }
     if (dipte || sonaKaydir) kutu.scrollTop = kutu.scrollHeight
     sonaKaydir = false
+    gorulenleriIsaretle(mesajlar)
     bitti()
   }))
 }
@@ -1281,7 +1428,10 @@ function olaylariBagla() {
   $('gorus').onclick = (e) => { if (e.target.id === 'gorus' || e.target.id === 'g-resim') $('g-kapat').click() }
   $('g-kaydet').onclick = (e) => { e.stopPropagation(); fotoKaydet() }
   const alan = $('s-metin')
-  alan.addEventListener('input', () => { boyutla(); $('s-gonder').disabled = !alan.value.trim() })
+  alan.addEventListener('input', () => {
+    boyutla(); $('s-gonder').disabled = !alan.value.trim()
+    if (alan.value.trim()) yaziyorHaberVer()
+  })
   alan.addEventListener('keydown', (e) => {
     const dokunmatik = window.matchMedia('(pointer: coarse)').matches
     if (e.key === 'Enter' && !e.shiftKey && !dokunmatik && !e.isComposing) { e.preventDefault(); metinGonder() }
@@ -1336,14 +1486,20 @@ function olaylariBagla() {
   }
 
   // bağlantı
-  addEventListener('online', () => { baglantiGoster(); aboneOl(); bekleyenleriGonder() })
+  addEventListener('online', () => { baglantiGoster(); aboneOl(); bekleyenleriGonder(); makbuzlariGonder(2000) })
   addEventListener('offline', baglantiGoster)
   document.addEventListener('visibilitychange', () => {
     if (document.hidden || !D.havuz) return
     aboneOl()
     bekleyenleriGonder()
+    makbuzlariGonder(2000)
     if (D.aktif) sohbetAc(D.aktif)
   })
+  $('a-goruldu').checked = gorulduAcik()
+  $('a-goruldu').onchange = () => {
+    localStorage.setItem('gorulduKapali', $('a-goruldu').checked ? '0' : '1')
+    if ($('a-goruldu').checked) makbuzlariGonder(500)
+  }
   addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); D.kurulumOlayi = e; if (D.pk) ipucuGoster() })
 }
 
@@ -1367,6 +1523,7 @@ function basla() {
   ipucuGoster()
   linktenEkle()
   setTimeout(() => eskiParcalariSil().catch(() => {}), 5000)
+  makbuzlariGonder(3000)
   if (bildirimDestekli() && Notification.permission === 'granted') aboneligiHazirla(false).catch((h) => console.warn('abonelik', h))
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {})
 }

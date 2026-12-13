@@ -8,6 +8,8 @@ Sunucusuz, uçtan uca şifreli mesajlaşma. iPhone, Android ve bilgisayarda tara
 - **Kimse okuyamaz.** Mesaj, sadece alıcının açabileceği kilitli bir zarfa konur (NIP-17 / NIP-44 şifreleme).
 - **Kendi sunucusu yok.** Zarflar herkese açık, ücretsiz Nostr posta noktalarına (röle) bırakılır. Röle zarfın içini göremez; kimin kime yazdığını da göremez. Mesaj aynı anda 6 röleye gider, biri çökse de diğerleri taşır.
 - **Arkadaşın kapalıysa** zarf rölede bekler, uygulamayı açınca gelir.
+- **Gönderildi / Telefonuna ulaştı / Görüldü** tikleri ve **yazıyor…** göstergesi. Bunlar da şifreli gider; "yazıyor" bilgisi posta noktalarında kalıcı saklanmaz. Ayarlar → Gizlilik'ten kapatılabilir.
+- **Fotoğraf gönderme:** küçültülür, parçalara bölünür, her parça ayrı şifreli zarfla gider, karşıda parmak iziyle doğrulanıp birleştirilir.
 - **Kurtarma anahtarı** ile hesap ve mesajlar başka cihazda geri yüklenir.
 - **Bildirimler:** Bildirimi açan kişinin telefonu, "bana bildirim şöyle gönderilir" biletini şifreli kanaldan sadece arkadaşlarına verir. Arkadaşı mesaj atınca bildirim onun telefonunda şifrelenir; küçük bir aracı (`arac/bildirim-araci.js`, Cloudflare Workers) bu kilitli zarfı Apple/Google'a iletir. Aracı hiçbir şey saklamaz, içeriği göremez.
 

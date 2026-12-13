@@ -1,6 +1,6 @@
 // YagiMesaj arka plan çalışanı: uygulama internetsiz de açılsın, kapalıyken bildirim göstersin.
 // Önce ağdan dener (güncel sürüm gelsin), olmazsa kayıtlı kopyayı verir.
-const ONBELLEK = 'yagimesaj-0.5.0'
+const ONBELLEK = 'yagimesaj-0.6.0'
 const DOSYALAR = [
   './', 'index.html', 'app.js', 'bildirim.js', 'manifest.webmanifest',
   'lib/nostr.js', 'lib/qrcode.min.js', 'lib/jsqr.min.js',
@@ -60,10 +60,12 @@ self.addEventListener('push', (e) => {
     const etiket = pk || 'yagimesaj'
     const eski = (await self.registration.getNotifications({ tag: etiket }))[0]
     const sayi = ((eski && eski.data && eski.data.sayi) || 0) + 1
-    await self.registration.showNotification(sayi > 1 ? `${ad} (${sayi} mesaj)` : ad, {
+    const arama = /^(📞|📹)/.test(metin)
+    await self.registration.showNotification(arama ? ad : sayi > 1 ? `${ad} (${sayi} mesaj)` : ad, {
       body: metin,
-      tag: etiket,
+      tag: arama ? 'arama-' + etiket : etiket,
       renotify: true,
+      requireInteraction: arama,
       icon: 'ikon/ikon-192.png',
       badge: 'ikon/rozet-96.png',
       data: { pk, sayi },

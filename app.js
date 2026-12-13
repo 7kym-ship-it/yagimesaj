@@ -7,7 +7,7 @@ import {
 } from './lib/nostr.js'
 import { vapidOlustur, vapidAcik, vapidYetki, pushSifrele, b64u } from './bildirim.js'
 
-const SURUM = '0.5.0'
+const SURUM = '0.6.0'
 // Türkiye'den ölçüldü (13 Aralık 2026): hepsi kimliği her seferinde değişen şifreli zarfı
 // kabul edip '#p' aramasıyla geri veriyor. Elenenler: relay.damus.io, relay.0xchat.com,
 // nostr.oxtr.dev (bağlanamadı), relay.nostr.net (standart dışı kimlik isteği),
@@ -45,6 +45,11 @@ const GECICI_ZARF = 21059
 const YAZIYOR_ROLELER = ['wss://nostr.mom', 'wss://nos.lol', 'wss://relay.snort.social', 'wss://nostr.data.haus']
 // Silme isteği (şifreli): "herkesten" → arkadaşa ve kendime, "benden" → sadece kendi cihazlarıma
 const SILME_TURU = 7105
+// Arama sinyalleri (şifreli): teklif, cevap, bitir; "çalıyor" geçici zarfla gider
+const ARAMA_TEKLIF = 7110, ARAMA_CEVAP = 7111, ARAMA_BITIR = 7112, ARAMA_CALIYOR = 7113
+const ARAMA_GECERLILIK = 60      // sn: bundan eski teklif çalmaz
+let ARAMA_ZAMAN_ASIMI = 45       // sn: cevap gelmezse cevapsız
+const VARSAYILAN_ICE = [{ urls: 'stun:stun.cloudflare.com:3478' }, { urls: 'stun:stun.l.google.com:19302' }]
 const SILINDI_YAZI = '🚫 Bu mesaj silindi'
 const DURUM_SIRA = { hata: 0, bekliyor: 0, gonderiliyor: 1, iletildi: 2, teslim: 3, goruldu: 4 }
 const MAKBUZ_GUN = 7    // daha eski mesajlar için makbuz gönderilmez (ör. geri yüklemede)
@@ -99,6 +104,23 @@ const db = {
   anahtarlar: (depo, aralik) => islem(depo, 'readonly', (s) => s.getAllKeys(aralik)),
   sohbet: (pk) => islem('mesajlar', 'readonly', (s) =>
     s.index('kisi_t').getAll(IDBKeyRange.bound([pk, -Infinity], [pk, Infinity]))),
+  // Oku-değiştir-yaz tek işlemde: araya başka güncelleme giremez (eski kopyayla üzerine yazma olmaz).
+  // fn kaydı yerinde değiştirir; false dönerse yazılmaz. Kayıt yoksa fn çağrılmaz. Sonuç: son hali.
+  guncelle: (k, fn) => new Promise((ok, red) => {
+    const tx = _db.transaction('mesajlar', 'readwrite')
+    const st = tx.objectStore('mesajlar')
+    let son
+    const istek = st.get(k)
+    istek.onsuccess = () => {
+      const v = istek.result
+      if (v === undefined) return
+      if (fn(v) === false) { son = v; return }
+      st.put(v); son = v
+    }
+    tx.oncomplete = () => ok(son)
+    tx.onerror = () => red(tx.error)
+    tx.onabort = () => red(tx.error)
+  }),
 }
 
 // ───────────────────────── Durum ─────────────────────────
@@ -271,7 +293,11 @@ const yayinlaniyor = new Set()
 async function yayinla(m) {
   if (!m.zarflar || yayinlaniyor.has(m.id)) return
   if (!navigator.onLine) {
-    if (m.durum !== 'bekliyor') { m.durum = 'bekliyor'; await db.put('mesajlar', m); sohbetCiz() }
+    if (m.durum !== 'bekliyor') {
+      m.durum = 'bekliyor'
+      await db.guncelle(m.id, (g) => { if (g.silindi || (DURUM_SIRA[g.durum] ?? 0) > DURUM_SIRA.gonderiliyor) return false; g.durum = 'bekliyor' })
+      sohbetCiz()
+    }
     return
   }
   yayinlaniyor.add(m.id)
@@ -293,10 +319,14 @@ async function yayinla(m) {
 
 // Gönderim bitmeden arkadaştan "teslim/görüldü" gelmiş olabilir: durumu asla geri düşürme
 async function durumuKoruyarakKaydet(m) {
-  const g = await db.get('mesajlar', m.id)
-  if (!g || g.silindi) return                              // gönderilirken silindi: geri getirme
-  if (g && (DURUM_SIRA[g.durum] ?? 0) > (DURUM_SIRA[m.durum] ?? 0)) { m.durum = g.durum; delete m.zarflar; delete m.ilerleme }
-  await db.put('mesajlar', m)
+  await db.guncelle(m.id, (g) => {
+    if (g.silindi) return false                              // gönderilirken silindi: geri getirme
+    const durum = (DURUM_SIRA[g.durum] ?? 0) > (DURUM_SIRA[m.durum] ?? 0) ? g.durum : m.durum
+    g.durum = durum
+    if ('zarflar' in m && durum === m.durum) g.zarflar = m.zarflar; else delete g.zarflar
+    if (typeof m.ilerleme === 'number' && durum === m.durum) g.ilerleme = m.ilerleme; else delete g.ilerleme
+  })
+  m.durum = (await db.get('mesajlar', m.id))?.durum ?? m.durum
 }
 
 async function bekleyenleriGonder() {
@@ -332,6 +362,7 @@ async function zarfGeldi(w) {
   if (r.kind === BILET_TURU) { await biletGeldi(r); return }
   if (r.kind === MAKBUZ_TURU) { await makbuzGeldi(r); return }
   if (r.kind === SILME_TURU) { await silmeGeldi(r); return }
+  if (r.kind >= ARAMA_TEKLIF && r.kind <= ARAMA_CALIYOR) { aramaSinyali(r); return }
   let foto = null
   if (r.kind === FOTO_TURU) {
     foto = fotoIcindekiler(r.content)
@@ -350,8 +381,11 @@ async function zarfGeldi(w) {
   const varolan = await db.get('mesajlar', r.id)
   if (varolan) {
     if (benden && (DURUM_SIRA[varolan.durum] ?? 0) < DURUM_SIRA.iletildi && !foto) {
-      varolan.durum = 'iletildi'; delete varolan.zarflar
-      await db.put('mesajlar', varolan); sohbetCiz()
+      await db.guncelle(r.id, (g) => {
+        if ((DURUM_SIRA[g.durum] ?? 0) >= DURUM_SIRA.iletildi || g.silindi) return false
+        g.durum = 'iletildi'; delete g.zarflar
+      })
+      sohbetCiz()
     }
     return
   }
@@ -406,13 +440,15 @@ async function makbuzGeldi(r) {
   let degisti = false
   for (const id of v.ids.slice(0, 300)) {
     if (typeof id !== 'string' || !HEX(64).test(id)) continue
-    const m = await db.get('mesajlar', id)
-    if (!m || !m.benden || m.kisi !== r.pubkey) continue      // sadece mesajın alıcısı işaretleyebilir
-    if ((DURUM_SIRA[m.durum] ?? 0) >= DURUM_SIRA[v.tur]) continue
-    m.durum = v.tur
-    delete m.zarflar; delete m.ilerleme                          // alıcı aldıysa yeniden göndermeye gerek yok
-    await db.put('mesajlar', m)
-    degisti = true
+    let oldu = false
+    await db.guncelle(id, (m) => {
+      if (!m.benden || m.kisi !== r.pubkey || m.silindi) return false   // sadece mesajın alıcısı işaretleyebilir
+      if ((DURUM_SIRA[m.durum] ?? 0) >= DURUM_SIRA[v.tur]) return false
+      m.durum = v.tur
+      delete m.zarflar; delete m.ilerleme                          // alıcı aldıysa yeniden göndermeye gerek yok
+      oldu = true
+    })
+    if (oldu) degisti = true
   }
   if (degisti && D.aktif === r.pubkey) sohbetCiz()
 }
@@ -445,11 +481,7 @@ async function makbuzTuru() {
           const w = nip59.createWrap(nip59.createSeal(rumor, D.sk, kisi), kisi)
           const sonuc = await Promise.allSettled(D.havuz.publish(D.roleler, w, { onauth: imzala }).map((p) => zamanAsimi(p, 15000)))
           if (!sonuc.some((x) => x.status === 'fulfilled')) continue
-          for (const m of dilim) {
-            const g2 = await db.get('mesajlar', m.id); if (!g2) continue
-            g2.makbuz = Math.max(g2.makbuz || 0, tur === 'goruldu' ? 2 : 1)
-            await db.put('mesajlar', g2)
-          }
+          for (const m of dilim) await db.guncelle(m.id, (g2) => { g2.makbuz = Math.max(g2.makbuz || 0, tur === 'goruldu' ? 2 : 1) })
         }
       }
     }
@@ -462,8 +494,8 @@ async function gorulenleriIsaretle(mesajlar) {
   let var_ = false
   for (const m of mesajlar) {
     if (m.benden || m.goruldu || m.makbuz === undefined || m.makbuz >= 2) continue
-    const g = await db.get('mesajlar', m.id); if (!g) continue
-    g.goruldu = true; await db.put('mesajlar', g); var_ = true
+    await db.guncelle(m.id, (g) => { if (g.goruldu) return false; g.goruldu = true })
+    var_ = true
   }
   if (var_ && gorulduAcik()) makbuzlariGonder(400)
 }
@@ -496,6 +528,7 @@ function geciciZarfAc(w) {
 function yaziyorGeldi(w) {
   let r
   try { r = geciciZarfAc(w) } catch { return }
+  if (r.kind === ARAMA_CALIYOR) { aramaSinyali(r); return }
   if (r.kind !== YAZIYOR_TURU || !D.kisiler.has(r.pubkey) || Math.abs(now() - r.created_at) > 20) return
   clearTimeout(D.yaziyor.get(r.pubkey))
   D.yaziyor.set(r.pubkey, setTimeout(() => { D.yaziyor.delete(r.pubkey); yaziyorGoster() }, 6000))
@@ -574,7 +607,7 @@ async function fotoBirlestir(f) {
     }
     const gelen = secilen.filter(Boolean).length
     if (gelen !== m.foto.gelen) {
-      m.foto.gelen = gelen; await db.put('mesajlar', m)
+      await db.guncelle(m.id, (g) => { if (!g.foto) return false; g.foto.gelen = gelen })
       if (D.aktif === m.kisi) sohbetCiz()
     }
     if (gelen < n) return
@@ -588,8 +621,8 @@ async function fotoBirlestir(f) {
     const bayt = b64coz(parcalar.join(''))
     if (bayt.length !== m.foto.boyut || await sha256(bayt) !== m.foto.sha) return
     await db.put('gorseller', new Blob([bayt], { type: m.foto.tip }), m.id)
-    m.foto.hazir = true; m.foto.gelen = n
-    await db.put('mesajlar', m)
+    const son = await db.guncelle(m.id, (g) => { if (!g.foto) return false; g.foto.hazir = true; g.foto.gelen = n })
+    if (!son?.foto) { await db.del('gorseller', m.id); return }   // bu arada silindiyse görseli de at
     kayit.tamam = true
     await db.put('fotolar', kayit)
     for (const a of anahtarlar) await db.del('parcalar', a)
@@ -687,9 +720,9 @@ async function fotoYayinla(m) {
     const sonuc = await Promise.all(grup.map((i) => yolla(z.ona[i], rOna)))
     grup.forEach((i, j) => { if (sonuc[j]) z.giden.push(i) })
     m.ilerleme = z.giden.length / toplam
-    const simdiki = await db.get('mesajlar', m.id)
+    const simdiki = await db.guncelle(m.id, (g) => { if (g.silindi) return false; g.zarflar = z; g.ilerleme = m.ilerleme })
     if (!simdiki || simdiki.silindi) return                 // gönderilirken silindi
-    await db.put('mesajlar', m); sohbetCiz()
+    sohbetCiz()
   }
   // 2) içindekiler (parçalar yerine ulaştıktan sonra, alıcı hepsini bir arada bulsun)
   if (z.giden.length === z.ona.length && navigator.onLine && await yolla(z.bas[0], D.roleler)) {
@@ -717,6 +750,273 @@ async function eskiParcalariSil() {
   }
 }
 
+// ───────────────────────── Sesli / görüntülü arama ─────────────────────────
+// Ses ve görüntü telefondan telefona doğrudan gider (WebRTC, DTLS-SRTP ile şifreli).
+// Bağlantı bilgileri (SDP) mevcut şifreli kanaldan; mühür sayesinde kimin aradığı doğrulanır.
+let A = null              // { cid, kisi, yon, video, pc, yerel, durum, bas, zaman, sayac }
+const bitenAramalar = new Set()
+
+if (yerelMi() && new URLSearchParams(location.search).get('aramasure')) ARAMA_ZAMAN_ASIMI = Number(new URLSearchParams(location.search).get('aramasure'))
+
+function iceSunuculari() {
+  const p = new URLSearchParams(location.search).get('ice')
+  if (p === 'yok' && yerelMi()) return []
+  return VARSAYILAN_ICE
+}
+
+function aramaZarfi(kisi, tur, icerik, gecici = false) {
+  const rumor = nip59.createRumor({ kind: tur, created_at: now(), tags: [['p', kisi]], content: JSON.stringify(icerik) }, D.sk)
+  const muhur = nip59.createSeal(rumor, D.sk, kisi)
+  if (!gecici) return nip59.createWrap(muhur, kisi)
+  const g = generateSecretKey()
+  return finalizeEvent({ kind: GECICI_ZARF, created_at: now(), tags: [['p', kisi]],
+    content: nip44.encrypt(JSON.stringify(muhur), nip44.getConversationKey(g, kisi)) }, g)
+}
+function sinyalYolla(kisi, tur, icerik, gecici = false) {
+  const w = aramaZarfi(kisi, tur, icerik, gecici)
+  return Promise.allSettled(D.havuz.publish(D.roleler, w, { onauth: imzala }).map((p) => zamanAsimi(p, 10000)))
+}
+
+// Adayları tek seferde göndermek için toplanmalarını bekle (en fazla 2.5 sn)
+function adaylariBekle(pc) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve()
+  return new Promise((ok) => {
+    const t = setTimeout(ok, 2500)
+    pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); ok() } })
+  })
+}
+
+async function medyaAl(video) {
+  return navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    video: video ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } } : false,
+  })
+}
+
+function baglantiKur() {
+  const pc = new RTCPeerConnection({ iceServers: iceSunuculari() })
+  pc.ontrack = (e) => {
+    const akim = e.streams[0] || new MediaStream([e.track])
+    $('ar-ses').srcObject = akim
+    $('ar-ses').play().catch(() => {})
+    if (A?.video) { $('ar-uzak').srcObject = akim; $('ar-uzak').play().catch(() => {}) }
+  }
+  pc.onconnectionstatechange = () => {
+    if (!A || A.pc !== pc) return
+    const d = pc.connectionState
+    if (d === 'connected') {
+      clearTimeout(A.kopma)
+      if (A.durum !== 'konusuluyor') { A.durum = 'konusuluyor'; A.bas = Date.now(); clearTimeout(A.zaman) }
+      aramaCiz()
+    } else if (d === 'disconnected') {
+      A.durum = 'kopuk'; aramaCiz()
+      clearTimeout(A.kopma)
+      A.kopma = setTimeout(() => { if (A?.pc === pc && pc.connectionState !== 'connected') aramaBitir('kapat', 'Bağlantı koptu') }, 12000)
+    } else if (d === 'failed') {
+      aramaBitir('kapat', A.bas ? 'Bağlantı koptu' : 'Bağlantı kurulamadı')
+    }
+  }
+  return pc
+}
+
+async function aramaBaslat(kisi, video) {
+  if (A) { tost('Zaten bir aramadasın'); return }
+  if (!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection) { tost('Bu tarayıcı aramayı desteklemiyor'); return }
+  if (!navigator.onLine) { tost('İnternet yok'); return }
+  const cid = bytesToHex(crypto.getRandomValues(new Uint8Array(12)))
+  A = { cid, kisi, yon: 'giden', video, durum: 'hazirlaniyor' }
+  aramaCiz()
+  try { A.yerel = await medyaAl(video) } catch (h) {
+    A = null; aramaCiz()
+    tost(video ? 'Kamera ya da mikrofon izni verilmedi' : 'Mikrofon izni verilmedi'); return
+  }
+  if (!A || A.cid !== cid) { A?.yerel?.getTracks().forEach((t) => t.stop()); return }
+  yerelGoster()
+  A.pc = baglantiKur()
+  for (const t of A.yerel.getTracks()) A.pc.addTrack(t, A.yerel)
+  await A.pc.setLocalDescription(await A.pc.createOffer())
+  await adaylariBekle(A.pc)
+  if (!A || A.cid !== cid) return
+  A.durum = 'araniyor'; aramaCiz()
+  const sonuc = await sinyalYolla(kisi, ARAMA_TEKLIF, { cid, video, sdp: A.pc.localDescription.sdp })
+  if (!A || A.cid !== cid) return
+  if (!sonuc.some((x) => x.status === 'fulfilled')) { aramaBitir(null, 'Aranamadı, internetini kontrol et'); return }
+  bildirimGonder(kisi, video ? '📹 Görüntülü arıyor' : '📞 Arıyor')
+  A.zaman = setTimeout(() => { if (A?.cid === cid && !A.bas) aramaBitir('cevapsiz', 'Cevap yok') }, ARAMA_ZAMAN_ASIMI * 1000)
+}
+
+async function aramaSinyali(r) {
+  let v
+  try { v = JSON.parse(r.content) } catch { return }
+  if (!v || typeof v.cid !== 'string' || !/^[0-9a-f]{24}$/.test(v.cid)) return
+  const kisi = r.pubkey
+  if (kisi === D.pk || !D.kisiler.has(kisi)) return               // sadece eklediğim kişiler arayabilir
+  const taze = Math.abs(now() - r.created_at) <= ARAMA_GECERLILIK
+
+  if (r.kind === ARAMA_TEKLIF) {
+    if (!taze || bitenAramalar.has(v.cid) || typeof v.sdp !== 'string' || v.sdp.length > 20000) return
+    if (A?.cid === v.cid) return
+    if (A) { sinyalYolla(kisi, ARAMA_BITIR, { cid: v.cid, neden: 'mesgul' }); return }
+    A = { cid: v.cid, kisi, yon: 'gelen', video: !!v.video, durum: 'caliyor', teklif: v.sdp }
+    sinyalYolla(kisi, ARAMA_CALIYOR, { cid: v.cid }, true)
+    zilCal(true)
+    aramaCiz()
+    A.zaman = setTimeout(() => { if (A?.cid === v.cid && A.durum === 'caliyor') aramaBitir(null, 'Cevapsız arama', true) }, ARAMA_ZAMAN_ASIMI * 1000)
+    return
+  }
+  if (!A || A.cid !== v.cid || A.kisi !== kisi) {
+    if (r.kind === ARAMA_BITIR) bitenAramalar.add(v.cid)     // teklif daha gelmediyse sonradan çalmasın
+    return
+  }
+  if (r.kind === ARAMA_CALIYOR && A.yon === 'giden' && A.durum === 'araniyor') { A.durum = 'caliyor'; aramaCiz() }
+  else if (r.kind === ARAMA_CEVAP && A.yon === 'giden' && typeof v.sdp === 'string' && !A.cevaplandi) {
+    A.cevaplandi = true
+    clearTimeout(A.zaman)
+    A.durum = 'baglaniyor'; aramaCiz()
+    try { await A.pc.setRemoteDescription({ type: 'answer', sdp: v.sdp }) } catch { aramaBitir('kapat', 'Bağlantı kurulamadı') }
+    A && (A.zaman = setTimeout(() => { if (A && !A.bas) aramaBitir('kapat', 'Bağlantı kurulamadı') }, 20000))
+  } else if (r.kind === ARAMA_BITIR) {
+    const neden = { red: 'Reddedildi', mesgul: 'Meşgul', iptal: 'Cevapsız arama', cevapsiz: 'Cevapsız arama', kapat: '' }[v.neden] ?? ''
+    aramaBitir(null, neden, A.yon === 'gelen' && !A.bas)
+  }
+}
+
+async function aramayiAc() {
+  if (!A || A.yon !== 'gelen' || A.durum !== 'caliyor') return
+  zilCal(false)
+  const cid = A.cid
+  A.durum = 'baglaniyor'; aramaCiz()
+  clearTimeout(A.zaman)
+  try { A.yerel = await medyaAl(A.video) } catch {
+    try { if (A.video) { A.yerel = await medyaAl(false); A.video = false } else throw 0 } catch {
+      tost('Mikrofon izni verilmedi'); aramaBitir('red', ''); return
+    }
+  }
+  if (!A || A.cid !== cid) { return }
+  yerelGoster()
+  A.pc = baglantiKur()
+  for (const t of A.yerel.getTracks()) A.pc.addTrack(t, A.yerel)
+  try {
+    await A.pc.setRemoteDescription({ type: 'offer', sdp: A.teklif })
+    await A.pc.setLocalDescription(await A.pc.createAnswer())
+  } catch { aramaBitir('kapat', 'Bağlantı kurulamadı'); return }
+  await adaylariBekle(A.pc)
+  if (!A || A.cid !== cid) return
+  sinyalYolla(A.kisi, ARAMA_CEVAP, { cid, sdp: A.pc.localDescription.sdp })
+  A.zaman = setTimeout(() => { if (A?.cid === cid && !A.bas) aramaBitir('kapat', 'Bağlantı kurulamadı') }, 20000)
+}
+
+// neden: karşıya gönderilecek sebep (null ise gönderme). yazi: ekranda/geçmişte gösterilecek
+async function aramaBitir(neden, yazi = '', cevapsiz = false) {
+  if (!A) return
+  const a = A
+  A = null
+  bitenAramalar.add(a.cid)
+  zilCal(false)
+  clearTimeout(a.zaman); clearTimeout(a.kopma)
+  if (neden) sinyalYolla(a.kisi, ARAMA_BITIR, { cid: a.cid, neden })
+  try { a.pc?.close() } catch {}
+  a.yerel?.getTracks().forEach((t) => t.stop())
+  for (const id of ['ar-ses', 'ar-uzak', 'ar-yerel']) { const el = $(id); el.srcObject = null }
+  // arama geçmişi (sadece bu cihazda)
+  const sure = a.bas ? Math.round((Date.now() - a.bas) / 1000) : 0
+  const tur = a.video ? 'görüntülü' : 'sesli'
+  const metin = sure ? `${a.video ? '📹' : '📞'} ${tur[0].toUpperCase() + tur.slice(1)} arama · ${sureFmt(sure)}`
+    : a.yon === 'gelen' ? (cevapsiz ? `${a.video ? '📹' : '📞'} Cevapsız ${tur} arama` : `${a.video ? '📹' : '📞'} ${tur[0].toUpperCase() + tur.slice(1)} arama reddedildi`)
+    : `${a.video ? '📹' : '📞'} ${yazi && yazi !== 'Cevap yok' ? yazi : 'Cevapsız'} · ${tur} arama`
+  const ms = Date.now()
+  const m = { id: 'arama:' + a.cid, kisi: a.kisi, benden: a.yon === 'giden', tur: 'arama', metin,
+    cevapsiz: !sure && (cevapsiz || a.yon === 'giden'), t: Math.floor(ms / 1000), ms, durum: 'iletildi' }
+  await db.put('mesajlar', m)
+  const k = D.kisiler.get(a.kisi)
+  if (k) {
+    k.son_t = m.t; k.son_metin = metin
+    if (a.yon === 'gelen' && cevapsiz && !(D.aktif === a.kisi && !document.hidden)) k.okunmamis = (k.okunmamis || 0) + 1
+    await db.put('kisiler', k)
+  }
+  if (yazi) tost(yazi)
+  aramaCiz()
+  listeCiz()
+  if (D.aktif === a.kisi) sohbetCiz(true)
+}
+
+const sureFmt = (sn) => `${Math.floor(sn / 60)}:${String(sn % 60).padStart(2, '0')}`
+
+function yerelGoster() {
+  if (A?.video && A.yerel) { $('ar-yerel').srcObject = A.yerel; $('ar-yerel').play().catch(() => {}) }
+}
+
+function aramaCiz() {
+  const ekran = $('arama')
+  clearInterval(aramaCiz.sayac)
+  if (!A) { ekran.classList.remove('acik', 'video', 'gelen'); return }
+  const k = D.kisiler.get(A.kisi) || { ad: 'Bilinmeyen' }
+  ekran.classList.add('acik')
+  ekran.classList.toggle('video', !!A.video && ['baglaniyor', 'konusuluyor', 'kopuk'].includes(A.durum))
+  ekran.classList.toggle('gelen', A.yon === 'gelen' && A.durum === 'caliyor')
+  $('ar-ad').textContent = k.ad
+  avatarYap($('ar-avatar'), k)
+  const durumYaz = () => {
+    $('ar-durum').textContent = {
+      hazirlaniyor: 'Hazırlanıyor…', araniyor: 'Aranıyor…', caliyor: A.yon === 'gelen' ? (A.video ? 'Görüntülü arıyor…' : 'Sesli arıyor…') : 'Çalıyor…',
+      baglaniyor: 'Bağlanıyor…', kopuk: 'Bağlantı zayıf, yeniden bağlanıyor…',
+      konusuluyor: sureFmt(Math.round((Date.now() - (A.bas || Date.now())) / 1000)),
+    }[A.durum] || ''
+  }
+  durumYaz()
+  if (A.durum === 'konusuluyor') aramaCiz.sayac = setInterval(() => A ? durumYaz() : clearInterval(aramaCiz.sayac), 1000)
+  $('ar-sessiz').classList.toggle('kapali', !!A.sessiz)
+  $('ar-kamera').hidden = !A.video
+  $('ar-kamera').classList.toggle('kapali', !!A.kameraKapali)
+}
+
+// Zil: dosya yerine tarayıcının ses motoruyla küçük bir melodi
+let zil = null
+function zilCal(ac) {
+  if (zil) { clearInterval(zil.t); try { zil.ctx.close() } catch {} ; zil = null }
+  if (!ac) { navigator.vibrate?.(0); return }
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)()
+    const cal = () => {
+      navigator.vibrate?.([400, 200, 400])
+      for (const [f, bas] of [[880, 0], [660, 0.18], [880, 0.5], [660, 0.68]]) {
+        const o = ctx.createOscillator(), g = ctx.createGain()
+        o.frequency.value = f; o.type = 'sine'
+        g.gain.setValueAtTime(0.0001, ctx.currentTime + bas)
+        g.gain.exponentialRampToValueAtTime(0.25, ctx.currentTime + bas + 0.02)
+        g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + bas + 0.16)
+        o.connect(g).connect(ctx.destination); o.start(ctx.currentTime + bas); o.stop(ctx.currentTime + bas + 0.17)
+      }
+    }
+    cal()
+    zil = { ctx, t: setInterval(cal, 2500) }
+  } catch {}
+}
+
+function aramaOlaylari() {
+  $('s-ara').onclick = () => D.aktif && aramaBaslat(D.aktif, false)
+  $('s-goruntulu').onclick = () => D.aktif && aramaBaslat(D.aktif, true)
+  $('ar-kabul').onclick = aramayiAc
+  $('ar-red').onclick = () => aramaBitir('red', '')
+  $('ar-kapat').onclick = () => {
+    if (!A) return
+    aramaBitir(A.bas ? 'kapat' : (A.yon === 'giden' ? 'iptal' : 'red'), '')
+  }
+  $('ar-sessiz').onclick = () => {
+    if (!A?.yerel) return
+    A.sessiz = !A.sessiz
+    A.yerel.getAudioTracks().forEach((t) => { t.enabled = !A.sessiz })
+    aramaCiz()
+  }
+  $('ar-kamera').onclick = () => {
+    if (!A?.yerel) return
+    A.kameraKapali = !A.kameraKapali
+    A.yerel.getVideoTracks().forEach((t) => { t.enabled = !A.kameraKapali })
+    aramaCiz()
+  }
+  addEventListener('pagehide', () => { if (A) aramaBitir(A.bas ? 'kapat' : 'iptal', '') })
+}
+
 // ───────────────────────── Mesaj silme ─────────────────────────
 async function mesajiYerelSil(m, tamamen) {
   if (m.tur === 'foto' || m.foto) {
@@ -730,10 +1030,15 @@ async function mesajiYerelSil(m, tamamen) {
   }
   if (tamamen) await db.del('mesajlar', m.id)
   else {
-    const g = (await db.get('mesajlar', m.id)) || m
-    g.silindi = true; g.metin = ''
-    delete g.tur; delete g.foto; delete g.zarflar; delete g.ilerleme
-    await db.put('mesajlar', g)
+    const son = await db.guncelle(m.id, (g) => {
+      g.silindi = true; g.metin = ''
+      delete g.tur; delete g.foto; delete g.zarflar; delete g.ilerleme
+    })
+    if (!son) {                                              // henüz kayıtlı değilse (çok nadir) silinmiş olarak kaydet
+      const g = { ...m, silindi: true, metin: '' }
+      delete g.tur; delete g.foto; delete g.zarflar; delete g.ilerleme
+      await db.put('mesajlar', g)
+    }
   }
   await kisiOnizlemeGuncelle(m.kisi)
 }
@@ -833,10 +1138,10 @@ function mesajMenusu(m) {
   s.push({ metin: 'Benden sil', tehlike: true, is: async () => {
     if (!(await sor('Mesaj silinsin mi?', 'Sadece senin cihazlarından silinir, arkadaşında kalır.', 'Sil', true))) return
     await mesajiYerelSil(m, true)
-    await silmeIstegi(m, 'ben')
+    if (m.tur !== 'arama') await silmeIstegi(m, 'ben')
     tost('Silindi')
   } })
-  if (m.benden && !m.silindi) s.push({ metin: 'Herkesten sil', tehlike: true, is: async () => {
+  if (m.benden && !m.silindi && m.tur !== 'arama') s.push({ metin: 'Herkesten sil', tehlike: true, is: async () => {
     if (!(await sor('Herkesten silinsin mi?', 'Mesaj arkadaşının telefonundan da silinir ve yerine "Bu mesaj silindi" yazar. Arkadaşın görmüş olabilir.', 'Herkesten sil', true))) return
     await mesajiYerelSil(m, false)
     await silmeIstegi(m, 'herkes')
@@ -1173,6 +1478,7 @@ function sohbetCiz(zorlaAsagi = false) {
       const b = document.createElement('div'); b.className = 'balon'
       const yazi = m.tur === 'foto' && !m.silindi ? fotoKutusu(m) : document.createElement('span')
       if (m.silindi) { yazi.textContent = SILINDI_YAZI; yazi.className = 'silindi' }
+      else if (m.tur === 'arama') { yazi.textContent = m.metin; yazi.className = 'arama-kayit' + (m.cevapsiz ? ' cevapsiz' : '') }
       else if (m.tur === 'foto') b.classList.add('foto-balon')
       else yazi.textContent = m.metin
       b.addEventListener('contextmenu', (e) => { e.preventDefault(); mesajMenusu(m) })
@@ -1180,7 +1486,7 @@ function sohbetCiz(zorlaAsagi = false) {
       const alt = document.createElement('div'); alt.className = 'alt'
       const saat = document.createElement('span'); saat.textContent = saatFmt.format(new Date(m.t * 1000))
       alt.append(saat)
-      if (m.benden && !m.silindi) {
+      if (m.benden && !m.silindi && m.tur !== 'arama') {
         const ik = document.createElement('span')
         ik.innerHTML = m.durum === 'goruldu' || m.durum === 'teslim' ? SVG.ciftTik
           : m.durum === 'iletildi' ? SVG.tik : m.durum === 'hata' ? SVG.uyari : SVG.saat
@@ -1689,6 +1995,7 @@ async function ana() {
     return
   }
   olaylariBagla()
+  aramaOlaylari()
   if ('serviceWorker' in navigator && isSecureContext) {
     navigator.serviceWorker.register('sw.js').catch(() => {})
     navigator.serviceWorker.addEventListener('message', (e) => {
@@ -1713,4 +2020,10 @@ async function ana() {
 ana()
 
 // test ve hata ayıklama için (konsoldan durum görmek)
-window.__yagimesaj = { D, db, kodCoz, npub, paylasimLinki, bagliSayisi, SURUM, aboneligiHazirla, biletleriPaylas, fotoBirlestir, eskiParcalariSil, silmeKuyrugunuGonder }
+window.__yagimesaj = { D, db, kodCoz, npub, paylasimLinki, bagliSayisi, SURUM, aboneligiHazirla, biletleriPaylas, fotoBirlestir, eskiParcalariSil, silmeKuyrugunuGonder, aramaDurumu: () => A && { durum: A.durum, yon: A.yon, video: A.video, bas: A.bas },
+  aramaIstatistik: async () => {
+    if (!A?.pc) return null
+    let ses = 0, goruntu = 0
+    for (const r of (await A.pc.getStats()).values()) if (r.type === 'inbound-rtp') { if (r.kind === 'audio') ses += r.bytesReceived; else goruntu += r.bytesReceived }
+    return { ses, goruntu, sessiz: !!A.sessiz, sesIziAcik: A.yerel?.getAudioTracks().every((t) => t.enabled) }
+  } }

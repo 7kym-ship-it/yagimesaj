@@ -2,7 +2,7 @@
 <html lang="tr">
 <head>
 <meta charset="utf-8">
-<meta name="yagimesaj-surum" content="0.5.0">
+<meta name="yagimesaj-surum" content="0.6.0">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>YagiMesaj</title>
 <meta name="description" content="Sunucusuz, uçtan uca şifreli mesajlaşma">
@@ -192,6 +192,36 @@
   .yaziyor { color: var(--vurgu2); font-style: italic; }
   .balon { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
   .balon .silindi { font-style: italic; opacity: .7; }
+  .balon .arama-kayit { font-weight: 500; }
+  .balon .arama-kayit.cevapsiz { color: var(--hata); }
+  .ben .balon .arama-kayit.cevapsiz { color: #ffd0d0; }
+  /* arama ekranı */
+  #arama { position: fixed; inset: 0; z-index: 45; display: none; flex-direction: column; justify-content: space-between;
+    background: radial-gradient(circle at 50% 30%, #3b2a7a, #120e24 70%); color: #fff; overflow: hidden; }
+  #arama.acik { display: flex; }
+  #arama video { display: none; }
+  #arama.video #ar-uzak { display: block; position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
+  #arama.video #ar-yerel { display: block; position: absolute; right: 14px; top: calc(env(safe-area-inset-top) + 14px); width: 100px; height: 140px;
+    object-fit: cover; border-radius: 14px; z-index: 2; background: #222; transform: scaleX(-1); box-shadow: 0 4px 16px rgba(0,0,0,.4); }
+  .ar-ust { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: calc(env(safe-area-inset-top) + 70px) 20px 0; text-align: center; }
+  #arama.video .ar-ust { padding-top: calc(env(safe-area-inset-top) + 20px); align-items: flex-start; text-shadow: 0 1px 4px rgba(0,0,0,.6); }
+  #arama.video .ar-ust .avatar { display: none; }
+  .ar-ust .avatar { width: 110px !important; height: 110px !important; font-size: 42px !important; margin-bottom: 8px; }
+  .ar-ust b { font-size: 26px; }
+  #ar-durum { font-size: 16px; opacity: .85; font-variant-numeric: tabular-nums; }
+  .ar-sifreli { font-size: 12px; opacity: .6; margin-top: 4px; }
+  .ar-alt { position: relative; z-index: 1; display: flex; justify-content: center; gap: 28px; padding: 20px 20px calc(env(safe-area-inset-bottom) + 40px); }
+  #arama .gelen-dugmeler { display: none; }
+  #arama.gelen .gelen-dugmeler { display: flex; gap: 70px; }
+  #arama.gelen .konusma-dugmeler { display: none; }
+  .ar-dugme { display: flex; flex-direction: column; align-items: center; gap: 8px; background: none; border: 0; color: #fff; font-size: 13px; }
+  .ar-dugme svg { width: 64px; height: 64px; padding: 18px; border-radius: 50%; background: rgba(255,255,255,.16); box-sizing: border-box; }
+  .ar-dugme.red svg { background: #ef4444; }
+  .ar-dugme.kabul svg { background: #22c55e; animation: zipla 1.2s ease-in-out infinite; }
+  .ar-dugme[hidden] { display: none; }
+  .ar-dugme .cizik { display: none; }
+  .ar-dugme.kapali svg { background: #fff; color: #111; }
+  .ar-dugme.kapali .cizik { display: block; }
   #menu { position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 40; display: none; align-items: flex-end; justify-content: center; }
   #menu.acik { display: flex; }
   #menu .kutu { width: min(480px, 100%); padding: 8px 10px calc(env(safe-area-inset-bottom) + 10px); display: flex; flex-direction: column; gap: 6px;
@@ -372,6 +402,8 @@
     <button class="ikon-btn" id="s-geri" aria-label="Geri"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg></button>
     <div class="avatar" id="s-avatar" style="width:38px;height:38px;font-size:15px"></div>
     <div class="baslik"><b id="s-ad"></b><small id="s-durum"></small></div>
+    <button class="ikon-btn" id="s-goruntulu" aria-label="Görüntülü ara"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="13" height="12" rx="2.5"/><path d="M15.5 10.5l6-3.5v10l-6-3.5z"/></svg></button>
+    <button class="ikon-btn" id="s-ara" aria-label="Sesli ara"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16.5v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 1.1 3.7 2 2 0 0 1 3.1 1.5h3a2 2 0 0 1 2 1.7c.13.96.36 1.9.7 2.8a2 2 0 0 1-.45 2.1L7.1 9.4a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.45c.9.34 1.84.57 2.8.7a2 2 0 0 1 1.7 2z"/></svg></button>
   </div>
   <div class="kaydir" id="mesajlar"></div>
   <div class="yazma">
@@ -479,6 +511,26 @@
   </div>
 </div>
 <div id="tost"></div>
+<div id="arama">
+  <video id="ar-uzak" playsinline autoplay></video>
+  <video id="ar-yerel" playsinline autoplay muted></video>
+  <audio id="ar-ses" autoplay></audio>
+  <div class="ar-ust">
+    <div class="avatar" id="ar-avatar"></div>
+    <b id="ar-ad"></b>
+    <div id="ar-durum"></div>
+    <div class="ar-sifreli">🔒 Uçtan uca şifreli</div>
+  </div>
+  <div class="ar-alt gelen-dugmeler">
+    <button class="ar-dugme red" id="ar-red" aria-label="Reddet"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .4-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.99.99 0 0 1 0-1.4C3.34 8.78 7.46 7 12 7s8.66 1.78 11.71 4.67c.18.18.29.43.29.71 0 .28-.11.53-.29.71l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28a11.27 11.27 0 0 0-2.67-1.85.996.996 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z"/></svg><span>Reddet</span></button>
+    <button class="ar-dugme kabul" id="ar-kabul" aria-label="Aç"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 15.5c-1.25 0-2.45-.2-3.57-.57a1.02 1.02 0 0 0-1.02.24l-2.2 2.2a15.07 15.07 0 0 1-6.59-6.59l2.2-2.21a.96.96 0 0 0 .25-1A11.36 11.36 0 0 1 8.5 4c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1 0 9.39 7.61 17 17 17 .55 0 1-.45 1-1v-3.5c0-.55-.45-1-1-1z"/></svg><span>Aç</span></button>
+  </div>
+  <div class="ar-alt konusma-dugmeler">
+    <button class="ar-dugme" id="ar-sessiz" aria-label="Sessize al"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3.5"/><path class="cizik" d="M3 3l18 18"/></svg><span>Sessiz</span></button>
+    <button class="ar-dugme" id="ar-kamera" aria-label="Kamera" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="13" height="12" rx="2.5"/><path d="M15.5 10.5l6-3.5v10l-6-3.5z"/><path class="cizik" d="M3 3l18 18"/></svg><span>Kamera</span></button>
+    <button class="ar-dugme red" id="ar-kapat" aria-label="Kapat"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .4-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.99.99 0 0 1 0-1.4C3.34 8.78 7.46 7 12 7s8.66 1.78 11.71 4.67c.18.18.29.43.29.71 0 .28-.11.53-.29.71l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28a11.27 11.27 0 0 0-2.67-1.85.996.996 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z"/></svg><span>Kapat</span></button>
+  </div>
+</div>
 <div id="menu"><div class="kutu" id="menu-kutu"></div></div>
 <div id="diyalog"><div class="kutu"><h3 id="d-baslik"></h3><p id="d-metin"></p><div class="dugmeler"><button class="btn ikinci" id="d-hayir">Vazgeç</button><button class="btn" id="d-evet">Tamam</button></div></div></div>
 

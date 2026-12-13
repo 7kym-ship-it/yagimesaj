@@ -7,7 +7,7 @@ import {
 } from './lib/nostr.js'
 import { vapidOlustur, vapidAcik, vapidYetki, pushSifrele, b64u } from './bildirim.js'
 
-const SURUM = '0.6.0'
+const SURUM = '0.6.1'
 // Türkiye'den ölçüldü (13 Aralık 2026): hepsi kimliği her seferinde değişen şifreli zarfı
 // kabul edip '#p' aramasıyla geri veriyor. Elenenler: relay.damus.io, relay.0xchat.com,
 // nostr.oxtr.dev (bağlanamadı), relay.nostr.net (standart dışı kimlik isteği),
@@ -787,10 +787,41 @@ function adaylariBekle(pc) {
 }
 
 async function medyaAl(video) {
-  return navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    video: video ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } } : false,
-  })
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      video: video ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } } : false,
+    })
+  } catch (h) {
+    // Bazı cihazlar ayrıntılı istekleri kabul etmiyor: en sade haliyle bir kez daha dene
+    if (['OverconstrainedError', 'ConstraintNotSatisfiedError', 'TypeError'].includes(h?.name)) {
+      return navigator.mediaDevices.getUserMedia({ audio: true, video: !!video })
+    }
+    throw h
+  }
+}
+
+// Hatanın gerçek sebebini söyle (izin mi, cihaz yok mu, başka uygulama mı kullanıyor)
+function medyaHatasi(h, video) {
+  const n = h?.name || ''
+  const neyi = video ? 'mikrofona ve kameraya' : 'mikrofona'
+  const ad = video ? 'Mikrofon ve Kamera' : 'Mikrofon'
+  console.warn('medya', n, h?.message)
+  if (['NotAllowedError', 'SecurityError', 'PermissionDeniedError'].includes(n)) {
+    const ua = navigator.userAgent
+    const nasil = iosBilgi()
+      ? `iPhone'da Ayarlar → Safari → ${ad} → "Sor" ya da "İzin Ver" yap. Sonra YagiMesaj'ı tamamen kapatıp yeniden aç ve tekrar ara; izin sorunca "İzin Ver" de.`
+      : /android/i.test(ua)
+        ? `Chrome'da ⋮ → Ayarlar → Site ayarları → ${ad} → 7kym-ship-it.github.io için "İzin ver" yap, sonra uygulamayı kapatıp aç.`
+        : `Adres çubuğunun solundaki kilit/ayar simgesine tıkla → ${ad} → "İzin ver", sonra sayfayı yenile. (Claude uygulamasının içindeki tarayıcı ${neyi} erişimi hiç vermez; normal tarayıcıda aç.)`
+    sor(`${ad} izni yok`, `Aramak için YagiMesaj'ın ${neyi} erişmesi gerekiyor. ${nasil}`, 'Tamam')
+  } else if (['NotFoundError', 'DevicesNotFoundError'].includes(n)) {
+    tost(video ? 'Kamera ya da mikrofon bulunamadı' : 'Mikrofon bulunamadı')
+  } else if (['NotReadableError', 'TrackStartError', 'AbortError'].includes(n)) {
+    tost(`${ad} başka bir uygulamada kullanılıyor (ör. Discord, oyun, başka bir arama). Onu kapatıp tekrar dene.`)
+  } else {
+    tost(`${ad} açılamadı (${n || 'bilinmeyen hata'})`)
+  }
 }
 
 function baglantiKur() {
@@ -828,7 +859,7 @@ async function aramaBaslat(kisi, video) {
   aramaCiz()
   try { A.yerel = await medyaAl(video) } catch (h) {
     A = null; aramaCiz()
-    tost(video ? 'Kamera ya da mikrofon izni verilmedi' : 'Mikrofon izni verilmedi'); return
+    medyaHatasi(h, video); return
   }
   if (!A || A.cid !== cid) { A?.yerel?.getTracks().forEach((t) => t.stop()); return }
   yerelGoster()
@@ -887,9 +918,11 @@ async function aramayiAc() {
   const cid = A.cid
   A.durum = 'baglaniyor'; aramaCiz()
   clearTimeout(A.zaman)
-  try { A.yerel = await medyaAl(A.video) } catch {
-    try { if (A.video) { A.yerel = await medyaAl(false); A.video = false } else throw 0 } catch {
-      tost('Mikrofon izni verilmedi'); aramaBitir('red', ''); return
+  try { A.yerel = await medyaAl(A.video) } catch (h1) {
+    // görüntülüde kamera açılamazsa sesle devam et
+    try { if (A?.video) { A.yerel = await medyaAl(false); A.video = false } else throw h1 } catch (h2) {
+      const v = A?.video
+      aramaBitir('red', ''); medyaHatasi(h2, v); return
     }
   }
   if (!A || A.cid !== cid) { return }

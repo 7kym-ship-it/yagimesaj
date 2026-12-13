@@ -15,7 +15,7 @@ for (const [ad, kacKereEski] of [['eski sayfa bir kez', 1], ['sunucu hep eski ve
   console.log(ad)
   if (kacKereEski === 1) {
     k('Bir kere yeniden yüklendi', yuklenme === 2, String(yuklenme))
-    k('Yeni sürümle açıldı, hata yok', durum.surum === '0.6.0' && durum.ekran === 'karsilama' && !hatalar.length, JSON.stringify(durum) + hatalar.join('|'))
+    k('Yeni sürümle açıldı, hata yok', durum.surum === '0.6.1' && durum.ekran === 'karsilama' && !hatalar.length, JSON.stringify(durum) + hatalar.join('|'))
   } else {
     k('En fazla bir kere yeniden yükledi (döngü yok)', yuklenme === 2, String(yuklenme))
   }

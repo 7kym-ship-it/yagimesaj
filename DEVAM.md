@@ -1,3 +1,7 @@
+# Not
+
+Güncel ve eksiksiz bilgi için **PROJE_KILAVUZU.md** dosyasına bak. Bu dosya 13 Aralık 2026 tarihli eski kısa nottur.
+
 # Durum notu (13 Aralık 2026)
 
 ## 0.3.0 — 13 Aralık öğleden sonra yayına alındı
